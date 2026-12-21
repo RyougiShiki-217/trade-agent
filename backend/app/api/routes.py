@@ -494,13 +494,14 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
 @router.get("/api/config/agy-status")
 async def agy_status(
     path: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     resolved = resolve_agy_binary(path)
     auth_ready = bool(
         resolved and (Path(resolve_agy_home(resolved)) / ".gemini" / "antigravity-cli").exists()
     )
-    models = await list_agy_models(path) if resolved else AGY_DEFAULT_MODELS
+    models = await list_agy_models(path, force_refresh=refresh) if resolved else AGY_DEFAULT_MODELS
     return {
         "detected": bool(resolved),
         "path": resolved,

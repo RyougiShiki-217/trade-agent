@@ -54,7 +54,14 @@ export function App() {
       setLogs(lg.items);
       setHistory(hi);
       setReflections(rf.items);
-      setConfig(cfg);
+      setConfig((prev: any) =>
+        prev &&
+        prev.updated_at === cfg.updated_at &&
+        prev.execution_mode === cfg.execution_mode &&
+        prev.agy_cli_detected === cfg.agy_cli_detected
+          ? prev
+          : cfg
+      );
       setAuthed(true);
     } catch (err: any) {
       if (err.message === "UNAUTHORIZED") {

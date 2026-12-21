@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const dist = join(import.meta.dir, "dist");
@@ -22,6 +22,10 @@ if (!result.success) {
   process.exit(1);
 }
 
+const buildTag = Date.now().toString();
 cpSync(join(import.meta.dir, "src/styles.css"), join(dist, "assets/styles.css"));
-cpSync(join(import.meta.dir, "index.html"), join(dist, "index.html"));
+const html = readFileSync(join(import.meta.dir, "index.html"), "utf-8")
+  .replace("/assets/styles.css", `/assets/styles.css?v=${buildTag}`)
+  .replace("/assets/main.js", `/assets/main.js?v=${buildTag}`);
+writeFileSync(join(dist, "index.html"), html, "utf-8");
 console.log("Built frontend successfully into ./dist");

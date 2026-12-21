@@ -260,6 +260,8 @@ import sys
 if len(sys.argv) > 1 and sys.argv[1] == "models":
     print("gemini-4-carbon-high          Gemini Carbon (High)")
     print("gemini-4-hydrogen-low         Gemini Hydrogen (Low)")
+    print("gemini-helium-high\\tGemini Helium (High)")
+    print("gemini-helium-low\\tGemini Helium (Low)")
     sys.exit(0)
 print('{"status":"SUCCESS","structured_output":{"ok":true,"reply":"ok"}}')
 """,
@@ -289,3 +291,27 @@ print('{"status":"SUCCESS","structured_output":{"ok":true,"reply":"ok"}}')
         model_ids = [m["id"] for m in data["models"]]
         assert "gemini-4-carbon-high" in model_ids
         assert "gemini-4-hydrogen-low" in model_ids
+        assert "gemini-helium-high" in model_ids
+        assert "gemini-helium-low" in model_ids
+
+        # Update mock agy script: cached call returns old models, refresh=true returns updated models.
+        _write_mock_agy(
+            fake_agy,
+            """
+import sys
+if len(sys.argv) > 1 and sys.argv[1] == "models":
+    print("gemini-4-neon-xhigh           Gemini Neon (XHigh)")
+    sys.exit(0)
+print('{"status":"SUCCESS","structured_output":{"ok":true,"reply":"ok"}}')
+""",
+        )
+        r_cached = client.get(f"/api/config/agy-status?path={fake_agy}")
+        assert r_cached.status_code == 200
+        cached_ids = [m["id"] for m in r_cached.json()["models"]]
+        assert "gemini-4-carbon-high" in cached_ids
+        assert "gemini-4-neon-xhigh" not in cached_ids
+
+        r_refreshed = client.get(f"/api/config/agy-status?path={fake_agy}&refresh=true")
+        assert r_refreshed.status_code == 200
+        refreshed_ids = [m["id"] for m in r_refreshed.json()["models"]]
+        assert refreshed_ids == ["gemini-4-neon-xhigh"]

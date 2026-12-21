@@ -1,6 +1,32 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { RefreshCcw, Save } from "lucide-react";
 import { apiFetch } from "../api";
+
+const DEFAULT_AGY_MODELS: { id: string; label: string }[] = [
+  { id: "gemini-4-neon-high", label: "Gemini Neon (High)" },
+  { id: "gemini-4-neon-xhigh", label: "Gemini Neon (XHigh)" },
+  { id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" },
+  { id: "gemini-4-neon-low", label: "Gemini Neon (Low)" },
+  { id: "gemini-4-carbon-high", label: "Gemini Carbon (High)" },
+  { id: "gemini-4-carbon-medium", label: "Gemini Carbon (Medium)" },
+  { id: "gemini-4-carbon-low", label: "Gemini Carbon (Low)" },
+  { id: "gemini-helium-high", label: "Gemini Helium (High)" },
+  { id: "gemini-helium-xhigh", label: "Gemini Helium (XHigh)" },
+  { id: "gemini-helium-medium", label: "Gemini Helium (Medium)" },
+  { id: "gemini-helium-low", label: "Gemini Helium (Low)" },
+  { id: "gemini-4-hydrogen-high", label: "Gemini Hydrogen (High)" },
+  { id: "gemini-4-hydrogen-xhigh", label: "Gemini Hydrogen (XHigh)" },
+  { id: "gemini-4-hydrogen-medium", label: "Gemini Hydrogen (Medium)" },
+  { id: "gemini-4-hydrogen-low", label: "Gemini Hydrogen (Low)" },
+  { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+  { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+  { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+  { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
+  { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)" },
+  { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)" },
+  { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
+  { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)" },
+];
 
 export function SettingsTab({
   config,
@@ -21,8 +47,14 @@ export function SettingsTab({
   const [bnSecret, setBnSecret] = useState("");
   const [newPwd, setNewPwd] = useState("");
   const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const syncedUpdatedAtRef = useRef<string>(config.updated_at);
   const [testingRole, setTestingRole] = useState<"chief" | "helper" | null>(null);
   const [probingAgy, setProbingAgy] = useState(false);
+  const [customAgyModel, setCustomAgyModel] = useState<{ chief: boolean; helper: boolean }>({
+    chief: false,
+    helper: false,
+  });
   const [agyStatus, setAgyStatus] = useState<{
     detected: boolean;
     path: string | null;
@@ -37,7 +69,9 @@ export function SettingsTab({
     models: [],
   });
 
-  const refreshAgyStatus = async (customPath?: string) => {
+  const agyModelList = agyStatus.models.length > 0 ? agyStatus.models : DEFAULT_AGY_MODELS;
+
+  const refreshAgyStatus = async (customPath?: string, forceRefresh = false) => {
     setProbingAgy(true);
     try {
       const candidate =
@@ -46,7 +80,10 @@ export function SettingsTab({
           : chief.provider === "agy_cli" && chief.base_url && chief.base_url !== "agy"
             ? chief.base_url
             : "";
-      const qs = candidate ? `?path=${encodeURIComponent(candidate)}` : "";
+      const params = new URLSearchParams();
+      if (candidate) params.set("path", candidate);
+      if (forceRefresh) params.set("refresh", "1");
+      const qs = params.toString() ? `?${params.toString()}` : "";
       const res = await apiFetch(`/api/config/agy-status${qs}`);
       setAgyStatus(res);
     } catch {
@@ -61,16 +98,23 @@ export function SettingsTab({
   }, []);
 
   const onProviderChange = (role: "chief" | "helper", newProvider: string) => {
+    setDirty(true);
     const cur = role === "chief" ? chief : helper;
     const setter = role === "chief" ? setChief : setHelper;
     if (newProvider === "agy_cli") {
-      const defaultModel = role === "chief" ? "gemini-4-carbon-high" : "gemini-4-hydrogen-low";
+      setCustomAgyModel((prev) => ({ ...prev, [role]: false }));
+      const preferred = role === "chief" ? "gemini-4-carbon-high" : "gemini-4-hydrogen-low";
+      const defaultModel = agyModelList.some((m) => m.id === preferred) ? preferred : "default";
+      const modelLow = (cur.model || "").trim().toLowerCase();
       const replaceModel =
-        !cur.model ||
-        cur.model === "gpt-4o" ||
-        cur.model === "gpt-4o-mini" ||
-        cur.model === "gemini-4-carbon" ||
-        cur.model === "gemini-4-hydrogen";
+        !modelLow ||
+        modelLow === "gpt-4o" ||
+        modelLow === "gpt-4o-mini" ||
+        modelLow === "gemini-4-carbon" ||
+        modelLow === "gemini-4-hydrogen" ||
+        modelLow.startsWith("claude-3") ||
+        modelLow.startsWith("gemini-1.") ||
+        modelLow.startsWith("gemini-2.");
       setter({
         ...cur,
         provider: newProvider,
@@ -117,13 +161,18 @@ export function SettingsTab({
   };
 
   useEffect(() => {
+    if (config.updated_at === syncedUpdatedAtRef.current) {
+      return;
+    }
+    syncedUpdatedAtRef.current = config.updated_at;
     setPrincipal(String(config.initial_principal_usdt));
     setCapitalMode(config.capital_mode);
     setWhitelist((config.whitelist_symbols || []).join(", "));
     setRisk({ ...config.risk_params });
     setChief({ ...config.llm_config.chief, api_key: "" });
     setHelper({ ...config.llm_config.helper, api_key: "" });
-  }, [config]);
+    setDirty(false);
+  }, [config.updated_at]);
 
   const saveAll = async () => {
     setSaving(true);
@@ -137,7 +186,7 @@ export function SettingsTab({
           risk_params: risk,
           chief_llm: {
             provider: chief.provider,
-            model: chief.model,
+            model: chief.provider === "agy_cli" ? (chief.model || "").trim() || "default" : chief.model,
             base_url: chief.base_url,
             input_cost_per_1m: Number(chief.input_cost_per_1m),
             output_cost_per_1m: Number(chief.output_cost_per_1m),
@@ -145,7 +194,7 @@ export function SettingsTab({
           },
           helper_llm: {
             provider: helper.provider,
-            model: helper.model,
+            model: helper.provider === "agy_cli" ? (helper.model || "").trim() || "default" : helper.model,
             base_url: helper.base_url,
             input_cost_per_1m: Number(helper.input_cost_per_1m),
             output_cost_per_1m: Number(helper.output_cost_per_1m),
@@ -159,6 +208,7 @@ export function SettingsTab({
       setBnKey("");
       setBnSecret("");
       setNewPwd("");
+      setDirty(false);
       onToast("配置已加密保存并热生效");
       await onSaved();
     } catch (err: any) {
@@ -194,6 +244,97 @@ export function SettingsTab({
     }
   };
 
+  const renderModelField = (role: "chief" | "helper") => {
+    const slot = role === "chief" ? chief : helper;
+    const setter = role === "chief" ? setChief : setHelper;
+    if (slot.provider !== "agy_cli") {
+      return (
+        <div className="field">
+          <label>Model</label>
+          <input
+            value={slot.model}
+            onChange={(e) => {
+              setter({ ...slot, model: e.target.value });
+              setDirty(true);
+            }}
+          />
+        </div>
+      );
+    }
+
+    if (customAgyModel[role]) {
+      return (
+        <div className="field">
+          <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span>Model（自定义输入）</span>
+            <button
+              type="button"
+              style={{
+                background: "none",
+                border: "none",
+                padding: 0,
+                color: "var(--accent, #58a6ff)",
+                cursor: "pointer",
+                fontSize: 12,
+              }}
+              onClick={() => {
+                setCustomAgyModel((prev) => ({ ...prev, [role]: false }));
+                if (!(slot.model || "").trim()) {
+                  setter({ ...slot, model: "default" });
+                  setDirty(true);
+                }
+              }}
+            >
+              返回下拉列表
+            </button>
+          </label>
+          <input
+            value={slot.model}
+            onChange={(e) => {
+              setter({ ...slot, model: e.target.value });
+              setDirty(true);
+            }}
+            placeholder="输入模型 ID，或填 default 跟随默认"
+          />
+        </div>
+      );
+    }
+
+    const currentVal = (slot.model || "").trim() || "default";
+    const inList = currentVal === "default" || agyModelList.some((m) => m.id === currentVal);
+    return (
+      <div className="field">
+        <label>
+          {agyStatus.models.length > 0
+            ? `Model（已从本机 agy models 同步 ${agyStatus.models.length} 个模型）`
+            : "Model（自动读取本机 agy models）"}
+        </label>
+        <select
+          value={currentVal}
+          onChange={(e) => {
+            if (e.target.value === "__custom__") {
+              setCustomAgyModel((prev) => ({ ...prev, [role]: true }));
+              return;
+            }
+            setter({ ...slot, model: e.target.value });
+            setDirty(true);
+          }}
+        >
+          <option value="default">跟随本机 agy 默认模型 (default · 免选自动)</option>
+          {!inList && (
+            <option value={currentVal}>{currentVal} (当前已存)</option>
+          )}
+          {agyModelList.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label} ({m.id})
+            </option>
+          ))}
+          <option value="__custom__">自定义输入其他模型 ID...</option>
+        </select>
+      </div>
+    );
+  };
+
   return (
     <div>
       <div className="card">
@@ -220,18 +361,18 @@ export function SettingsTab({
         <div className="form-grid">
           <div className="field">
             <label>指派本金配额 (USDT)</label>
-            <input type="number" value={principal} onChange={(e) => setPrincipal(e.target.value)} />
+            <input type="number" value={principal} onChange={(e) => { setPrincipal(e.target.value); setDirty(true); }} />
           </div>
           <div className="field">
             <label>收益管理模式</label>
-            <select value={capitalMode} onChange={(e) => setCapitalMode(e.target.value)}>
+            <select value={capitalMode} onChange={(e) => { setCapitalMode(e.target.value); setDirty(true); }}>
               <option value="COMPOUND">自动复利 (COMPOUND)</option>
               <option value="SIMPLE">单利锁利 (SIMPLE)</option>
             </select>
           </div>
           <div className="field">
             <label>主流币白名单（逗号分隔）</label>
-            <input value={whitelist} onChange={(e) => setWhitelist(e.target.value)} />
+            <input value={whitelist} onChange={(e) => { setWhitelist(e.target.value); setDirty(true); }} />
           </div>
         </div>
       </div>
@@ -257,7 +398,7 @@ export function SettingsTab({
                 type="number"
                 step="any"
                 value={risk[k]}
-                onChange={(e) => setRisk({ ...risk, [k]: Number(e.target.value) })}
+                onChange={(e) => { setRisk({ ...risk, [k]: Number(e.target.value) }); setDirty(true); }}
               />
             </div>
           ))}
@@ -285,20 +426,12 @@ export function SettingsTab({
             <button
               className="btn"
               disabled={probingAgy}
-              onClick={() => refreshAgyStatus()}
+              onClick={() => refreshAgyStatus(undefined, true)}
             >
               <RefreshCcw size={12} /> {probingAgy ? "检测中..." : "重新检测 agy"}
             </button>
           </div>
         </div>
-
-        <datalist id="agy-model-options">
-          {agyStatus.models.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.label}
-            </option>
-          ))}
-        </datalist>
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "6px 0 10px" }}>
           <h4 style={{ margin: 0, fontSize: 13 }}>主操盘手 (Chief Trader)</h4>
@@ -320,20 +453,12 @@ export function SettingsTab({
               <option value="agy_cli">Antigravity CLI (agy 本地免 Key 模式)</option>
             </select>
           </div>
-          <div className="field">
-            <label>Model</label>
-            <input
-              list={chief.provider === "agy_cli" ? "agy-model-options" : undefined}
-              value={chief.model}
-              onChange={(e) => setChief({ ...chief, model: e.target.value })}
-              placeholder={chief.provider === "agy_cli" ? "gemini-4-carbon-high / gemini-4-neon-high" : ""}
-            />
-          </div>
+          {renderModelField("chief")}
           <div className="field">
             <label>{chief.provider === "agy_cli" ? "agy 命令路径" : "Base URL"}</label>
             <input
               value={chief.base_url}
-              onChange={(e) => setChief({ ...chief, base_url: e.target.value })}
+              onChange={(e) => { setChief({ ...chief, base_url: e.target.value }); setDirty(true); }}
               placeholder={chief.provider === "agy_cli" ? "默认 agy，也可填绝对路径" : ""}
             />
           </div>
@@ -348,7 +473,7 @@ export function SettingsTab({
             ) : (
               <>
                 <label>API Key（已存: {chief.api_key_masked || "未配置"}）</label>
-                <input type="password" value={chief.api_key} onChange={(e) => setChief({ ...chief, api_key: e.target.value })} placeholder="留空表示不修改" />
+                <input type="password" value={chief.api_key} onChange={(e) => { setChief({ ...chief, api_key: e.target.value }); setDirty(true); }} placeholder="留空表示不修改" />
               </>
             )}
           </div>
@@ -374,20 +499,12 @@ export function SettingsTab({
               <option value="agy_cli">Antigravity CLI (agy 本地免 Key 模式)</option>
             </select>
           </div>
-          <div className="field">
-            <label>Model</label>
-            <input
-              list={helper.provider === "agy_cli" ? "agy-model-options" : undefined}
-              value={helper.model}
-              onChange={(e) => setHelper({ ...helper, model: e.target.value })}
-              placeholder={helper.provider === "agy_cli" ? "gemini-4-hydrogen-low / default" : ""}
-            />
-          </div>
+          {renderModelField("helper")}
           <div className="field">
             <label>{helper.provider === "agy_cli" ? "agy 命令路径" : "Base URL"}</label>
             <input
               value={helper.base_url}
-              onChange={(e) => setHelper({ ...helper, base_url: e.target.value })}
+              onChange={(e) => { setHelper({ ...helper, base_url: e.target.value }); setDirty(true); }}
               placeholder={helper.provider === "agy_cli" ? "默认 agy，也可填绝对路径" : ""}
             />
           </div>
@@ -402,7 +519,7 @@ export function SettingsTab({
             ) : (
               <>
                 <label>API Key（已存: {helper.api_key_masked || "未配置"}）</label>
-                <input type="password" value={helper.api_key} onChange={(e) => setHelper({ ...helper, api_key: e.target.value })} placeholder="留空表示不修改" />
+                <input type="password" value={helper.api_key} onChange={(e) => { setHelper({ ...helper, api_key: e.target.value }); setDirty(true); }} placeholder="留空表示不修改" />
               </>
             )}
           </div>
@@ -414,22 +531,29 @@ export function SettingsTab({
         <div className="form-grid">
           <div className="field">
             <label>Binance API Key（已存: {config.binance_api_key_masked || "未配置"}）</label>
-            <input type="password" value={bnKey} onChange={(e) => setBnKey(e.target.value)} placeholder="仅开启合约交易，禁止提现" />
+            <input type="password" value={bnKey} onChange={(e) => { setBnKey(e.target.value); setDirty(true); }} placeholder="仅开启合约交易，禁止提现" />
           </div>
           <div className="field">
             <label>Binance API Secret</label>
-            <input type="password" value={bnSecret} onChange={(e) => setBnSecret(e.target.value)} placeholder="留空表示不修改" />
+            <input type="password" value={bnSecret} onChange={(e) => { setBnSecret(e.target.value); setDirty(true); }} placeholder="留空表示不修改" />
           </div>
           <div className="field">
             <label>修改管理员登录密码（可选）</label>
-            <input type="password" value={newPwd} onChange={(e) => setNewPwd(e.target.value)} placeholder="至少 6 位" />
+            <input type="password" value={newPwd} onChange={(e) => { setNewPwd(e.target.value); setDirty(true); }} placeholder="至少 6 位" />
           </div>
         </div>
       </div>
 
-      <button className="btn btn-primary" disabled={saving} onClick={saveAll}>
-        <Save size={15} /> {saving ? "保存中..." : "保存全部配置"}
-      </button>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <button className="btn btn-primary" disabled={saving} onClick={saveAll}>
+          <Save size={15} /> {saving ? "保存中..." : "保存全部配置"}
+        </button>
+        {dirty && (
+          <span className="badge badge-amber">
+            配置已修改，请点击「保存全部配置」持久化生效
+          </span>
+        )}
+      </div>
     </div>
   );
 }

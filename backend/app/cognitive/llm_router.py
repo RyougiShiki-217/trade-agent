@@ -67,15 +67,29 @@ AGY_MODEL_ALIASES: dict[str, str] = {
 }
 
 AGY_DEFAULT_MODELS: list[dict[str, str]] = [
-    {"id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)"},
-    {"id": "gemini-4-carbon-medium", "label": "Gemini Carbon (Medium)"},
     {"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"},
     {"id": "gemini-4-neon-xhigh", "label": "Gemini Neon (XHigh)"},
-    {"id": "gemini-4-hydrogen-low", "label": "Gemini Hydrogen (Low)"},
-    {"id": "gemini-4-hydrogen-medium", "label": "Gemini Hydrogen (Medium)"},
+    {"id": "gemini-4-neon-medium", "label": "Gemini Neon (Medium)"},
+    {"id": "gemini-4-neon-low", "label": "Gemini Neon (Low)"},
+    {"id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)"},
+    {"id": "gemini-4-carbon-medium", "label": "Gemini Carbon (Medium)"},
+    {"id": "gemini-4-carbon-low", "label": "Gemini Carbon (Low)"},
+    {"id": "gemini-helium-high", "label": "Gemini Helium (High)"},
+    {"id": "gemini-helium-xhigh", "label": "Gemini Helium (XHigh)"},
+    {"id": "gemini-helium-medium", "label": "Gemini Helium (Medium)"},
+    {"id": "gemini-helium-low", "label": "Gemini Helium (Low)"},
     {"id": "gemini-4-hydrogen-high", "label": "Gemini Hydrogen (High)"},
-    {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
+    {"id": "gemini-4-hydrogen-xhigh", "label": "Gemini Hydrogen (XHigh)"},
+    {"id": "gemini-4-hydrogen-medium", "label": "Gemini Hydrogen (Medium)"},
+    {"id": "gemini-4-hydrogen-low", "label": "Gemini Hydrogen (Low)"},
+    {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"},
+    {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"},
     {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
+    {"id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 (Medium)"},
+    {"id": "claude-opus-5-5-low", "label": "Claude Opus 5.5 (Low)"},
+    {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
+    {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)"},
+    {"id": "claude-sonnet-5-5-low", "label": "Claude Sonnet 5.5 (Low)"},
 ]
 
 
@@ -189,11 +203,22 @@ def resolve_agy_home(agy_bin: str | None = None) -> str:
     return str(real_home)
 
 
-async def list_agy_models(configured_path: str | None = None) -> list[dict[str, str]]:
+_AGY_MODELS_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
+_AGY_MODELS_CACHE_TTL_SEC = 300.0
+
+
+async def list_agy_models(
+    configured_path: str | None = None,
+    force_refresh: bool = False,
+) -> list[dict[str, str]]:
     """Query `agy models` for live model IDs, falling back to AGY_DEFAULT_MODELS."""
     agy_bin = resolve_agy_binary(configured_path)
     if not agy_bin:
         return list(AGY_DEFAULT_MODELS)
+    if not force_refresh and agy_bin in _AGY_MODELS_CACHE:
+        ts, cached = _AGY_MODELS_CACHE[agy_bin]
+        if time.monotonic() - ts < _AGY_MODELS_CACHE_TTL_SEC:
+            return list(cached)
     env = os.environ.copy()
     env["HOME"] = resolve_agy_home(agy_bin)
     env["PATH"] = f"{Path(agy_bin).parent}{os.pathsep}{env.get('PATH', '')}"
@@ -206,7 +231,7 @@ async def list_agy_models(configured_path: str | None = None) -> list[dict[str, 
             env=env,
         )
         try:
-            stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+            stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             proc.kill()
             await proc.wait()
@@ -217,12 +242,28 @@ async def list_agy_models(configured_path: str | None = None) -> list[dict[str, 
         models: list[dict[str, str]] = []
         seen: set[str] = set()
         for line in text.splitlines():
-            clean = line.strip()
-            m = re.match(r"^([a-z0-9][a-z0-9._-]+)\s{2,}(.+)$", clean)
-            if m and m.group(1) not in seen:
-                seen.add(m.group(1))
-                models.append({"id": m.group(1), "label": m.group(2).strip()})
-        return models or list(AGY_DEFAULT_MODELS)
+            clean = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", line).strip()
+            if not clean:
+                continue
+            m = re.match(r"^([a-z0-9][a-z0-9._-]+)(?:\t+|\s{2,})(.+)$", clean)
+            if m:
+                model_id = m.group(1)
+                if model_id in {"id", "model", "models", "name"}:
+                    continue
+                if model_id not in seen:
+                    seen.add(model_id)
+                    models.append({"id": model_id, "label": m.group(2).strip()})
+                continue
+            m_slug = re.match(r"^([a-z0-9]+(?:-[a-z0-9._]+)+)$", clean)
+            if m_slug:
+                model_id = m_slug.group(1)
+                if model_id not in seen:
+                    seen.add(model_id)
+                    models.append({"id": model_id, "label": model_id})
+        if models:
+            _AGY_MODELS_CACHE[agy_bin] = (time.monotonic(), models)
+            return list(models)
+        return list(AGY_DEFAULT_MODELS)
     except Exception:
         return list(AGY_DEFAULT_MODELS)
 
