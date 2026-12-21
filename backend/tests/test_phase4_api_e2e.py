@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from app.cognitive.llm_router import LLMCallResult
 from app.domain.models import D
 from app.domain.schemas import TraderDecisionOutput
-from app.main import create_app
+from app.main import bind_available_socket, create_app
 
 
 def test_full_api_e2e_lifecycle_and_spa(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -141,3 +141,86 @@ def test_full_api_e2e_lifecycle_and_spa(tmp_path: Path, monkeypatch: pytest.Monk
         assert r_kill.json()["state"] == "STOPPED"
         assert len(client.get("/api/positions/active").json()["items"]) == 0
         assert len(client.get("/api/reflections").json()["items"]) == 1
+
+
+def test_auto_increment_port_binding() -> None:
+    import socket
+
+    s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s1.bind(("127.0.0.1", 0))
+    s1.listen(1)
+    p = s1.getsockname()[1]
+
+    s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s2.bind(("127.0.0.1", p + 1))
+        s2.listen(1)
+        sock, actual = bind_available_socket("127.0.0.1", start_port=p, max_tries=10)
+        try:
+            assert actual == p + 2
+        finally:
+            sock.close()
+    finally:
+        s1.close()
+        s2.close()
+
+
+def test_cli_launcher_skips_occupied_port(tmp_path: Path) -> None:
+    import os
+    import socket
+    import subprocess
+    import sys
+    import time
+    import urllib.request
+
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    blocked_port = blocker.getsockname()[1]
+
+    env = os.environ.copy()
+    env["TRADE_AGENT_DATA_DIR"] = str(tmp_path)
+    env["TRADE_AGENT_DB_PATH"] = str(tmp_path / "port_test.db")
+    env["TRADE_AGENT_OFFLINE"] = "1"
+    env["ADMIN_INITIAL_PASSWORD"] = "testpass123"
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "app.main", "--host", "127.0.0.1", "--port", str(blocked_port)],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    active_port_file = tmp_path / ".active_port"
+    try:
+        chosen_port = None
+        for _ in range(50):
+            if active_port_file.exists():
+                val = active_port_file.read_text(encoding="utf-8").strip()
+                if val.isdigit():
+                    chosen_port = int(val)
+                    break
+            time.sleep(0.1)
+        assert chosen_port is not None, "Server did not write .active_port"
+        assert chosen_port >= blocked_port + 1
+
+        healthy = False
+        for _ in range(40):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{chosen_port}/healthz", timeout=1) as resp:
+                    if resp.status == 200:
+                        healthy = True
+                        break
+            except Exception:
+                time.sleep(0.1)
+        assert healthy, f"Server on port {chosen_port} did not respond healthy"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        blocker.close()
+        assert proc.returncode is not None

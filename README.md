@@ -16,21 +16,23 @@
 ```bash
 cp .env.example .env
 # 编辑 .env 设置强密码 ADMIN_INITIAL_PASSWORD
-docker compose up -d --build
+./start.sh --docker
+# 或手动指定宿主机端口：TRADE_AGENT_HOST_PORT=8005 docker compose up -d --build
 ```
 
-默认仅监听 `127.0.0.1:8000`，生产环境建议前置 **Caddy / Nginx** 配置 HTTPS 反向代理。
+默认从 `127.0.0.1:8000` 开始尝试绑定；若端口被占用，`./start.sh --docker` 会自动向后递增（`8001 -> 8002 ...`）并打印最终访问地址。生产环境建议前置 **Caddy / Nginx** 配置 HTTPS 反向代理。
 
 ## 本地直接运行
 
 ```bash
-# 1. 构建轻量前端静态包
-cd frontend && bun install && bun run build && cd ..
+# 推荐：一键启动（若缺少前端 dist 会自动构建，8000 被占用自动递增至可用端口）
+ADMIN_INITIAL_PASSWORD=your_strong_pass ./start.sh
 
-# 2. 启动单 worker FastAPI 服务（必须保持 --workers 1）
+# 或手动启动（保持单进程 workers=1，同样支持端口被占用自动递增）
+cd frontend && bun install && bun run build && cd ..
 cd backend
 TRADE_AGENT_DATA_DIR=../data ADMIN_INITIAL_PASSWORD=your_strong_pass \
-  uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+  python3 -m app.main --host 0.0.0.0 --port 8000
 ```
 
 ## 免 API Key 模式：使用本地 Antigravity CLI (`agy`)

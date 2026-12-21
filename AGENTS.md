@@ -23,13 +23,15 @@ pytest /root/trade-agent/backend/tests -v
 cd /root/trade-agent/frontend && bun run build
 # 如修改了依赖，先执行 bun install
 
-# 本地直接启动服务（必须保持 --workers 1）
+# 本地直接启动服务（单进程 workers=1，起始端口 8000 被占用时自动递增）
+./start.sh
+# 或手动运行：
 cd /root/trade-agent/backend && \
   TRADE_AGENT_DATA_DIR=../data \
-  uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+  python3 -m app.main --host 0.0.0.0 --port 8000
 
-# Docker 单容器构建与启动
-docker compose up -d --build
+# Docker 单容器构建与启动（自动探测宿主机空闲端口）
+./start.sh --docker
 ```
 
 > 说明：离线调试或测试环境可设置 `TRADE_AGENT_OFFLINE=1` 禁止后台连接币安 WebSocket 与外部 RSS。

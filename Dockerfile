@@ -26,6 +26,6 @@ RUN mkdir -p /data
 VOLUME ["/data"]
 EXPOSE 8000
 
-# IMPORTANT: Always keep --workers 1 so Single-Flight lock, WS cache & PaperBroker stay singleton!
+# IMPORTANT: python3 -m app.main enforces workers=1 and auto-increments port if occupied!
 WORKDIR /app/backend
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["python3", "-m", "app.main"]

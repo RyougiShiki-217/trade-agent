@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import logging
+import os
+import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
+import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -80,3 +84,95 @@ def create_app(
 
 
 app = create_app()
+
+logger = logging.getLogger(__name__)
+
+
+def _is_port_actively_listening(port: int) -> bool:
+    """Return True if a service is actively accepting connections on IPv4 or IPv6 loopback."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.08)
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            return True
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe6:
+            probe6.settimeout(0.08)
+            if probe6.connect_ex(("::1", port, 0, 0)) == 0:
+                return True
+    except OSError:
+        # IPv6 disabled on host; ignore.
+        pass
+    return False
+
+
+def bind_available_socket(
+    host: str = "0.0.0.0",
+    start_port: int = 8000,
+    max_tries: int = 100,
+) -> tuple[socket.socket, int]:
+    """Bind the first free TCP port starting at `start_port` (race-free pre-bound socket)."""
+    if start_port < 1 or start_port > 65535:
+        raise ValueError(f"Invalid start_port: {start_port}")
+    end_port = min(65535, start_port + max(1, max_tries) - 1)
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+    for port in range(start_port, end_port + 1):
+        if _is_port_actively_listening(port):
+            continue
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+            sock.set_inheritable(True)
+            return sock, port
+        except OSError:
+            sock.close()
+            continue
+
+    raise RuntimeError(f"在端口范围 {start_port}..{end_port} 内未找到可用端口")
+
+
+def run_server(
+    host: str = "0.0.0.0",
+    start_port: int = 8000,
+    max_tries: int = 100,
+) -> None:
+    """Launch Uvicorn (--workers 1) on the first available port starting from `start_port`."""
+    sock, actual_port = bind_available_socket(host=host, start_port=start_port, max_tries=max_tries)
+    active_port_file = get_data_dir() / ".active_port"
+    try:
+        active_port_file.write_text(str(actual_port), encoding="utf-8")
+        if actual_port != start_port:
+            logger.warning(
+                "端口 %d 已被占用，已自动递增切换至可用端口 %d", start_port, actual_port
+            )
+        logger.info("trade-agent 启动监听: http://%s:%d (workers=1)", host, actual_port)
+        config = uvicorn.Config(app, host=host, port=actual_port, workers=1)
+        server = uvicorn.Server(config)
+        server.run(sockets=[sock])
+    finally:
+        sock.close()
+        active_port_file.unlink(missing_ok=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="trade-agent server with auto-incrementing port")
+    parser.add_argument("--host", default=os.environ.get("TRADE_AGENT_HOST", "0.0.0.0"))
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("TRADE_AGENT_PORT", "8000")),
+        help="起始监听端口（被占用时自动向后递增）",
+    )
+    parser.add_argument(
+        "--max-port-tries",
+        type=int,
+        default=int(os.environ.get("TRADE_AGENT_MAX_PORT_TRIES", "100")),
+        help="最大递增尝试次数",
+    )
+    args = parser.parse_args()
+    run_server(host=args.host, start_port=args.port, max_tries=args.max_port_tries)
+
+
+if __name__ == "__main__":
+    main()
