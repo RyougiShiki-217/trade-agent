@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Awaitable, Callable
 
@@ -58,16 +60,19 @@ class NewsMacroWorker:
         summarize_fn: SummarizeCallback | None = None,
         on_black_swan: BlackSwanCallback | None = None,
         poll_interval_sec: float = 600.0,
+        active_recon_interval_sec: float = 1800.0,
         offline: bool = False,
         rss_feeds: list[str] | None = None,
     ) -> None:
         self.summarize_fn = summarize_fn
         self.on_black_swan = on_black_swan
         self.poll_interval_sec = poll_interval_sec
+        self.active_recon_interval_sec = active_recon_interval_sec
         self.offline = offline
         self.rss_feeds = rss_feeds or DEFAULT_RSS_FEEDS
         self.state = MacroHazardState()
         self._seen_hashes: set[str] = set()
+        self._last_recon_mono: float = 0.0
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -105,10 +110,14 @@ class NewsMacroWorker:
             self.state.fear_greed_label = fng_label
 
         headlines = await self._fetch_filtered_headlines()
-        if headlines and self.summarize_fn is not None:
+        due_active_recon = (self._last_recon_mono == 0.0) or (
+            time.monotonic() - self._last_recon_mono >= self.active_recon_interval_sec
+        )
+        if self.summarize_fn is not None and (bool(headlines) or due_active_recon):
             try:
                 new_state = await self.summarize_fn(headlines)
                 if new_state is not None:
+                    self._last_recon_mono = time.monotonic()
                     new_state.fear_greed_index = self.state.fear_greed_index
                     new_state.fear_greed_label = self.state.fear_greed_label
                     new_state.updated_at = utc_now_iso()
@@ -124,6 +133,29 @@ class NewsMacroWorker:
         else:
             self.state.updated_at = utc_now_iso()
         return self.state
+
+    async def fetch_symbol_search_headlines(self, query: str, limit: int = 5) -> list[str]:
+        """Fail-open Google News RSS search for fast breaking catalyst hints."""
+        if self.offline:
+            return []
+        url = (
+            "https://news.google.com/rss/search"
+            f"?q={urllib.parse.quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
+        )
+        out: list[str] = []
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                r = await client.get(url)
+                if r.status_code != 200:
+                    return []
+                root = ET.fromstring(r.text)
+                for item in root.findall(".//item")[:limit]:
+                    title_el = item.find("title")
+                    if title_el is not None and title_el.text:
+                        out.append(title_el.text.strip())
+        except Exception as exc:
+            logger.debug("Quick symbol RSS search failed (fail-open): %s", exc)
+        return out
 
     async def _fetch_fear_greed(self) -> tuple[int | None, str | None]:
         try:

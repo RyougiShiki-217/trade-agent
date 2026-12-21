@@ -415,3 +415,132 @@ async def test_state_reconciler_external_close_and_missing_sl(tmp_path: Path) ->
         assert restored_sls == [("ETHUSDT", D("3000"))]
     finally:
         await db.close()
+
+
+def test_all_llm_prompts_are_pure_english() -> None:
+    import re
+
+    from app.cognitive.prompts import (
+        CHIEF_TRADER_SYSTEM_PROMPT,
+        HELPER_ANOMALY_RECON_SYSTEM_PROMPT,
+        HELPER_NEWS_SYSTEM_PROMPT,
+        HELPER_REFLECTION_SYSTEM_PROMPT,
+    )
+
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+    for name, text in [
+        ("CHIEF_TRADER_SYSTEM_PROMPT", CHIEF_TRADER_SYSTEM_PROMPT),
+        ("HELPER_NEWS_SYSTEM_PROMPT", HELPER_NEWS_SYSTEM_PROMPT),
+        ("HELPER_ANOMALY_RECON_SYSTEM_PROMPT", HELPER_ANOMALY_RECON_SYSTEM_PROMPT),
+        ("HELPER_REFLECTION_SYSTEM_PROMPT", HELPER_REFLECTION_SYSTEM_PROMPT),
+        ("MacroHazardState.summary", MacroHazardState().summary),
+    ]:
+        assert not cjk_re.search(text), f"{name} must not contain CJK characters"
+
+
+@pytest.mark.asyncio
+async def test_anomaly_flash_web_recon_enriches_chief_and_fails_open(tmp_path: Path) -> None:
+    from app.domain.enums import HazardLevel
+    from app.domain.models import LLMConfig, LLMProviderSlot
+    from app.domain.schemas import NewsHazardOutput
+    from app.orchestrator import TradingOrchestrator
+
+    db = Database(tmp_path / "recon.db")
+    await db.connect()
+    try:
+        box = SecretBox(data_dir=tmp_path)
+        orch = TradingOrchestrator(db, box, offline=False)
+        await orch.repo.update_config(
+            engine_state=EngineState.RUNNING,
+            llm_config=LLMConfig(
+                chief=LLMProviderSlot(provider="agy_cli", model="default", base_url="agy", api_key_enc=None),
+                helper=LLMProviderSlot(provider="agy_cli", model="default", base_url="agy", api_key_enc=None),
+            ),
+        )
+        orch.cache.update_mark_price("SOLUSDT", D("210"), D("0.0001"), 0)
+        orch.cache.update_book_ticker("SOLUSDT", D("209.9"), D("210.1"), D("10"), D("10"))
+
+        async def noop_imbal(_sym: str) -> None:
+            return None
+
+        async def fake_rss(_query: str, limit: int = 5) -> list[str]:
+            return ["SOL network congestion reported on mainnet"]
+
+        orch.deriv_poller.fetch_orderbook_imbalance = noop_imbal  # type: ignore[method-assign]
+        orch.news_worker.fetch_symbol_search_headlines = fake_rss  # type: ignore[method-assign]
+
+        calls: list[dict[str, Any]] = []
+        helper_should_timeout = {"flag": False}
+
+        async def spy_invoke(
+            slot, system_prompt, user_prompt, schema, temperature=0.2, enable_web_search=False
+        ):
+            calls.append(
+                {
+                    "schema": schema.__name__,
+                    "web": enable_web_search,
+                    "user_prompt": user_prompt,
+                }
+            )
+            if schema is NewsHazardOutput:
+                if helper_should_timeout["flag"]:
+                    raise asyncio.TimeoutError("simulated recon timeout")
+                parsed = NewsHazardOutput(
+                    hazard_level="BLACK_SWAN_ALERT",
+                    summary="Major validator outage reported across Solana RPC nodes.",
+                    confidence=0.88,
+                )
+                return LLMCallResult(
+                    parsed=parsed,
+                    raw_text="{}",
+                    model_name="mock-helper",
+                    prompt_tokens=200,
+                    completion_tokens=60,
+                    cached_tokens=0,
+                    cost_usd=0.0,
+                    latency_ms=300,
+                    status="SUCCESS",
+                )
+            decision = TraderDecisionOutput(
+                market_assessment="ok",
+                inner_monologue="stay flat",
+                actions=[{"action": "WAIT_NO_ACTION", "reason": "catalyst check"}],  # type: ignore[list-item]
+            )
+            return LLMCallResult(
+                parsed=decision,
+                raw_text="{}",
+                model_name="mock-chief",
+                prompt_tokens=500,
+                completion_tokens=80,
+                cached_tokens=0,
+                cost_usd=0.0,
+                latency_ms=150,
+                status="SUCCESS",
+            )
+
+        orch.llm_router.invoke_structured = spy_invoke  # type: ignore[method-assign]
+
+        # Scenario 1: Helper runs first with enable_web_search=True, enriches Chief's trigger.summary
+        ev = WakeupEvent(3, 1, TriggerType.VOLATILITY_OI_ANOMALY, "SOLUSDT anomaly: 15m volume > 3x MA20", symbol="SOLUSDT")
+        await orch._handle_wakeup(ev)
+        assert len(calls) == 2
+        assert calls[0]["schema"] == "NewsHazardOutput" and calls[0]["web"] is True
+        assert "SOL network congestion reported on mainnet" in calls[0]["user_prompt"]
+        assert calls[1]["schema"] == "TraderDecisionOutput" and calls[1]["web"] is False
+        assert "Helper Web Recon [BLACK_SWAN_ALERT]" in calls[1]["user_prompt"]
+        assert orch.news_worker.state.hazard_level == HazardLevel.BLACK_SWAN_ALERT
+
+        # Scenario 2: Helper times out -> fail-open, Chief still executes and logs SUCCESS
+        calls.clear()
+        helper_should_timeout["flag"] = True
+        ev2 = WakeupEvent(3, 2, TriggerType.VOLATILITY_OI_ANOMALY, "SOLUSDT anomaly: 15m OI change 4.5%", symbol="SOLUSDT")
+        await orch._handle_wakeup(ev2)
+        assert len(calls) == 2
+        assert calls[0]["web"] is True
+        assert calls[1]["schema"] == "TraderDecisionOutput" and calls[1]["web"] is False
+        logs, total = await orch.repo.list_decision_logs(ExecutionMode.PAPER)
+        assert total == 3  # 1 ANOMALY_WEB_RECON + 2 CHIEF_TRADER
+        chief_logs = [l for l in logs if l["role"] == "CHIEF_TRADER"]
+        assert len(chief_logs) == 2 and all(l["status"] == "SUCCESS" for l in chief_logs)
+    finally:
+        await db.close()

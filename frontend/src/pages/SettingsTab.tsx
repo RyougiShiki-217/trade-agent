@@ -480,7 +480,7 @@ export function SettingsTab({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "6px 0 10px" }}>
-          <h4 style={{ margin: 0, fontSize: 13 }}>辅助轻量脑 (Helper · 快讯/复盘)</h4>
+          <h4 style={{ margin: 0, fontSize: 13 }}>辅助情报与复盘脑 (Helper · 联网情报/异动急查/复盘)</h4>
           <button
             className="btn"
             disabled={testingRole !== null}

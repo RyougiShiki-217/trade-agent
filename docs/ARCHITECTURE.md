@@ -209,6 +209,10 @@ stateDiagram-v2
 
 ### 5.2 主操盘手（Chief Trader）System Prompt 核心原则
 
+> 统一语言约定：所有运行时发送给 LLM 的系统提示词与回灌记忆上下文（`prompts.py`、`llm_router.py` 无头指令与重试提示、唤醒触发摘要、`MacroHazardState` 默认摘要、复盘兜底规则及连通性探测）统一使用英文，以提升指令遵循稳定性与 Token 效率。
+>
+> 联网情报分层（方案 A）：仅辅助情报脑（`HELPER_NEWS`）启用只读 Web Search（`enable_web_search=True`），负责每 30 分钟主动巡检未来 24h 宏观日历与突发风险，以及在 `VOLATILITY_OI_ANOMALY` 异动时先执行限时 fail-open 归因急查（严禁引用网页陈旧价格，实时报价仅取自币安 WebSocket）；主操盘手（`CHIEF_TRADER`）与复盘脑（`HELPER_REFLECTION`）保持零工具单轮推理，兼顾延迟与防 Prompt 注入隔离。
+
 1. **反过度交易铁律**：空仓等待是职业交易员最常见的仓位。若当前多空结构矛盾、盈亏比不足或处于重大数据公布前夕，必须优先输出 `WAIT_NO_ACTION` 并挂好价格闹钟。
 2. **自上而下共振原则**：以 `4H / 1H` 决定交易方向（顺大势优先）与核心支撑阻力；仅在 `15m / 5m` 出现结构确认、回踩确认或量价/CVD 背离时扣动扳机。
 3. **最低盈亏比约束**：新开仓的第一/加权止盈目标相对止损的预期盈亏比必须满足 `Reward:Risk >= 1.5`（含预估手续费），否则放弃交易。

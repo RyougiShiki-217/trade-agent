@@ -315,3 +315,49 @@ print('{"status":"SUCCESS","structured_output":{"ok":true,"reply":"ok"}}')
         assert r_refreshed.status_code == 200
         refreshed_ids = [m["id"] for m in r_refreshed.json()["models"]]
         assert refreshed_ids == ["gemini-4-neon-xhigh"]
+
+
+@pytest.mark.asyncio
+async def test_agy_cli_web_search_toggle(tmp_path: Path) -> None:
+    record_file = tmp_path / "ws_captured.json"
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy_ws",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+prompt_arg = next((a[3:] for a in args if a.startswith("-p=")), "")
+Path({str(record_file)!r}).write_text(json.dumps({{
+    "prompt": prompt_arg,
+    "headless_env": os.environ.get("AGY_CLI_NONINTERACTIVE_HEADLESS"),
+    "cwd_entries": os.listdir(os.getcwd()),
+    "has_sandbox": "--sandbox" in args,
+}}), encoding="utf-8")
+print(json.dumps({{
+    "status": "SUCCESS",
+    "structured_output": {{
+        "market_assessment": "ok",
+        "inner_monologue": "ok",
+        "actions": [{{"action": "WAIT_NO_ACTION", "reason": "ok"}}]
+    }}
+}}))
+""",
+    )
+    box = SecretBox(data_dir=tmp_path)
+    router = LLMRouter(box)
+    slot = LLMProviderSlot(provider="agy_cli", model="default", base_url=str(mock_agy), api_key_enc=None)
+
+    await router.invoke_structured(slot, "sys", "usr", TraderDecisionOutput, enable_web_search=False)
+    cap_off = json.loads(record_file.read_text(encoding="utf-8"))
+    assert "Do NOT invoke any file, search, browser, or shell tools" in cap_off["prompt"]
+    assert cap_off["headless_env"] == "true"
+    assert cap_off["has_sandbox"] is True
+    assert cap_off["cwd_entries"] == ["schema.json"]
+
+    await router.invoke_structured(slot, "sys", "usr", TraderDecisionOutput, enable_web_search=True)
+    cap_on = json.loads(record_file.read_text(encoding="utf-8"))
+    assert "ONLY the read-only `search_web` tool" in cap_on["prompt"]
+    assert cap_on["headless_env"] == "true"
+    assert cap_on["has_sandbox"] is True
+    assert cap_on["cwd_entries"] == ["schema.json"]

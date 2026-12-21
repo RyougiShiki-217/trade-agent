@@ -282,6 +282,7 @@ class LLMRouter:
         user_prompt: str,
         schema: type[T],
         temperature: float = 0.2,
+        enable_web_search: bool = False,
     ) -> LLMCallResult[T]:
         api_key = self.secret_box.decrypt(slot.api_key_enc) if slot.api_key_enc else None
         if not slot.is_keyless and not api_key:
@@ -309,7 +310,13 @@ class LLMRouter:
         for attempt in range(2):
             try:
                 raw_text, pt, ct, cached = await self._call_provider(
-                    slot, api_key or "", system_prompt, prompt_text, temperature, schema=schema
+                    slot,
+                    api_key or "",
+                    system_prompt,
+                    prompt_text,
+                    temperature,
+                    schema=schema,
+                    enable_web_search=enable_web_search,
                 )
                 total_pt += pt
                 total_ct += ct
@@ -335,7 +342,7 @@ class LLMRouter:
                 if attempt == 0:
                     prompt_text = (
                         f"{user_prompt}\n\n"
-                        f"[上一次输出 JSON 校验失败，请严格修复并只输出合法 JSON]:\n{last_err[:500]}"
+                        f"[Previous JSON output failed schema validation. Fix the errors below and output ONLY valid JSON]:\n{last_err[:500]}"
                     )
                     continue
                 latency_ms = int((time.monotonic() - t0) * 1000)
@@ -388,16 +395,28 @@ class LLMRouter:
         user_prompt: str,
         temperature: float,
         schema: type[BaseModel],
+        enable_web_search: bool = False,
     ) -> tuple[str, int, int, int]:
         prov = slot.provider.lower().strip()
         if prov in ("agy_cli", "agy"):
-            return await self._call_agy_cli(slot, system_prompt, user_prompt, schema)
+            return await self._call_agy_cli(
+                slot, system_prompt, user_prompt, schema, enable_web_search=enable_web_search
+            )
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
             if prov == "anthropic":
-                return await self._call_anthropic(client, slot, api_key, system_prompt, user_prompt, temperature)
+                return await self._call_anthropic(
+                    client, slot, api_key, system_prompt, user_prompt, temperature,
+                    enable_web_search=enable_web_search,
+                )
             if prov == "gemini":
-                return await self._call_gemini(client, slot, api_key, system_prompt, user_prompt, temperature)
-            return await self._call_openai_compat(client, slot, api_key, system_prompt, user_prompt, temperature)
+                return await self._call_gemini(
+                    client, slot, api_key, system_prompt, user_prompt, temperature,
+                    enable_web_search=enable_web_search,
+                )
+            return await self._call_openai_compat(
+                client, slot, api_key, system_prompt, user_prompt, temperature,
+                enable_web_search=enable_web_search,
+            )
 
     async def _run_agy_subprocess(
         self,
@@ -433,6 +452,7 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
         schema: type[BaseModel],
+        enable_web_search: bool = False,
     ) -> tuple[str, int, int, int]:
         agy_bin = resolve_agy_binary(slot.base_url)
         if not agy_bin:
@@ -440,10 +460,19 @@ class LLMRouter:
                 "未在本机找到 agy 命令，请确认已安装并登录 Antigravity CLI，或在配置页填写 agy 可执行文件绝对路径"
             )
 
-        instruction = (
-            "重要运行约束：你当前作为纯量化交易推理引擎在无头模式运行，"
-            "禁止调用任何文件读写、搜索或终端命令工具，仅依据下方系统规则与输入数据直接输出合法 JSON。"
-        )
+        if enable_web_search:
+            instruction = (
+                "CRITICAL RUNTIME CONSTRAINT: You are running in headless mode as a crypto & macro risk "
+                "intelligence analyst. You MAY invoke ONLY the read-only `search_web` tool (at most 2 targeted "
+                "queries) to verify breaking crypto news and upcoming 24h macro schedules. Do NOT invoke any "
+                "file, edit, browser, or shell/terminal tools. Output ONLY valid JSON matching the schema."
+            )
+        else:
+            instruction = (
+                "CRITICAL RUNTIME CONSTRAINT: You are running in headless mode as a pure quantitative "
+                "trading inference engine. Do NOT invoke any file, search, browser, or shell tools. "
+                "Rely strictly on the SYSTEM INSTRUCTIONS and INPUT PAYLOAD below and output ONLY valid JSON."
+            )
         full_prompt = (
             f"{instruction}\n\n"
             f"### SYSTEM INSTRUCTIONS\n{system_prompt}\n\n"
@@ -548,8 +577,10 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
         temperature: float,
+        enable_web_search: bool = False,
     ) -> tuple[str, int, int, int]:
         base = slot.base_url.rstrip("/")
+        base_low = base.lower()
         url = f"{base}/chat/completions"
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -564,7 +595,24 @@ class LLMRouter:
             "temperature": temperature,
             "response_format": {"type": "json_object"},
         }
+        used_openrouter_web = False
+        used_openai_web = False
+        if enable_web_search:
+            if "openrouter.ai" in base_low:
+                payload["plugins"] = [{"id": "web", "max_results": 3}]
+                used_openrouter_web = True
+            elif "api.openai.com" in base_low:
+                payload.pop("response_format", None)
+                payload["web_search_options"] = {"search_context_size": "low"}
+                used_openai_web = True
         resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code == 400 and used_openrouter_web:
+            payload.pop("plugins", None)
+            resp = await client.post(url, headers=headers, json=payload)
+        elif resp.status_code == 400 and used_openai_web:
+            payload.pop("web_search_options", None)
+            payload["response_format"] = {"type": "json_object"}
+            resp = await client.post(url, headers=headers, json=payload)
         if resp.status_code == 400 and "response_format" in resp.text:
             payload.pop("response_format", None)
             resp = await client.post(url, headers=headers, json=payload)
@@ -585,6 +633,7 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
         temperature: float,
+        enable_web_search: bool = False,
     ) -> tuple[str, int, int, int]:
         base = slot.base_url.rstrip("/") if slot.base_url else "https://api.anthropic.com"
         url = f"{base}/v1/messages" if not base.endswith("/v1") else f"{base}/messages"
@@ -593,14 +642,19 @@ class LLMRouter:
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
-        payload = {
+        payload: dict[str, Any] = {
             "model": slot.model,
             "max_tokens": 2048,
             "temperature": temperature,
             "system": system_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
         }
+        if enable_web_search:
+            payload["tools"] = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 2}]
         resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code == 400 and enable_web_search:
+            payload.pop("tools", None)
+            resp = await client.post(url, headers=headers, json=payload)
         resp.raise_for_status()
         data = resp.json()
         text = "".join(
@@ -620,19 +674,33 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
         temperature: float,
+        enable_web_search: bool = False,
     ) -> tuple[str, int, int, int]:
         base = slot.base_url.rstrip("/") if slot.base_url else "https://generativelanguage.googleapis.com"
         url = f"{base}/v1beta/models/{slot.model}:generateContent"
         headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-        payload = {
+        payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {
+            "generationConfig": (
+                {"temperature": temperature}
+                if enable_web_search
+                else {
+                    "temperature": temperature,
+                    "responseMimeType": "application/json",
+                }
+            ),
+        }
+        if enable_web_search:
+            payload["tools"] = [{"google_search": {}}]
+        resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code == 400 and enable_web_search:
+            payload.pop("tools", None)
+            payload["generationConfig"] = {
                 "temperature": temperature,
                 "responseMimeType": "application/json",
-            },
-        }
-        resp = await client.post(url, headers=headers, json=payload)
+            }
+            resp = await client.post(url, headers=headers, json=payload)
         resp.raise_for_status()
         data = resp.json()
         text = data["candidates"][0]["content"]["parts"][0]["text"]

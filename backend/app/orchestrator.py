@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Awaitable, Callable
 
 from app.cognitive.llm_router import LLMRouter
-from app.cognitive.prompts import HELPER_NEWS_SYSTEM_PROMPT
+from app.cognitive.prompts import HELPER_ANOMALY_RECON_SYSTEM_PROMPT, HELPER_NEWS_SYSTEM_PROMPT
 from app.cognitive.reflection_worker import ReflectionWorker
 from app.cognitive.trader_agent import TraderAgent
 from app.config import SecretBox, is_offline_mode
@@ -263,7 +264,7 @@ class TradingOrchestrator:
             await self.record_equity_snapshot()
         return {"ok": True, "principal_usdt": float(p0)}
 
-    async def manual_wake(self, reason: str = "用户手动触发巡检") -> bool:
+    async def manual_wake(self, reason: str = "Manual inspection triggered by user") -> bool:
         return self.scheduler.enqueue(TriggerType.MANUAL_WAKE, reason)
 
     # ── Event Callbacks ──────────────────────────────────────────────────────
@@ -277,6 +278,10 @@ class TradingOrchestrator:
         if not self.offline:
             for sym in cfg.whitelist_symbols:
                 await self.deriv_poller.fetch_orderbook_imbalance(sym)
+            if event.trigger_type == TriggerType.VOLATILITY_OI_ANOMALY and event.symbol:
+                flash_note = await self._run_anomaly_web_recon(event.symbol, event.summary)
+                if flash_note:
+                    event = dataclasses.replace(event, summary=f"{event.summary} | {flash_note}")
         await self.trader_agent.run_decision_cycle(event)
         await self.record_equity_snapshot()
 
@@ -298,18 +303,30 @@ class TradingOrchestrator:
         slot = cfg.llm_config.helper
         if not slot.is_configured:
             return None
+        headline_block = (
+            "\n".join(f"- {h}" for h in headlines)
+            if headlines
+            else "(No new RSS headlines in this polling window; use web search if available to verify breaking crypto risks and upcoming 24h macro events.)"
+        )
+        prompt = (
+            f"Current UTC Time: {utc_now_iso()}\n"
+            f"Tracked Perpetual Symbols: {', '.join(cfg.whitelist_symbols)}\n"
+            f"Latest RSS Headlines:\n{headline_block}"
+        )
         res = await self.llm_router.invoke_structured(
             slot,
             HELPER_NEWS_SYSTEM_PROMPT,
-            "最新快讯标题:\n" + "\n".join(f"- {h}" for h in headlines),
+            prompt,
             NewsHazardOutput,
             temperature=0.1,
+            enable_web_search=True,
         )
-        await self.repo.insert_decision_log(
+        trigger_summary = f"Macro & news web recon ({len(headlines)} RSS items)"
+        log_id = await self.repo.insert_decision_log(
             mode=cfg.execution_mode,
             role=DecisionRole.HELPER_NEWS.value,
-            trigger_type="MACRO_NEWS_POLL",
-            trigger_summary=f"快讯摘要 ({len(headlines)}条)",
+            trigger_type="MACRO_WEB_RECON",
+            trigger_summary=trigger_summary,
             model_name=res.model_name,
             market_assessment=res.parsed.hazard_level if res.parsed else None,
             inner_monologue=res.parsed.summary if res.parsed else res.error,
@@ -320,6 +337,23 @@ class TradingOrchestrator:
             latency_ms=res.latency_ms,
             status=res.status,
         )
+        await self._emit(
+            "decision_log",
+            {
+                "id": log_id,
+                "mode": cfg.execution_mode.value,
+                "role": DecisionRole.HELPER_NEWS.value,
+                "trigger_type": "MACRO_WEB_RECON",
+                "trigger_summary": trigger_summary,
+                "model_name": res.model_name,
+                "market_assessment": res.parsed.hazard_level if res.parsed else None,
+                "inner_monologue": res.parsed.summary if res.parsed else res.error,
+                "cost_usd": res.cost_usd,
+                "latency_ms": res.latency_ms,
+                "status": res.status,
+                "created_at": utc_now_iso(),
+            },
+        )
         if res.parsed is None:
             return None
         return MacroHazardState(
@@ -329,6 +363,92 @@ class TradingOrchestrator:
             minutes_to_event=res.parsed.minutes_to_event,
             confidence=res.parsed.confidence,
         )
+
+    async def _run_anomaly_web_recon(self, symbol: str, anomaly_summary: str) -> str | None:
+        """Fail-open flash web recon triggered by 15m volatility/volume/OI anomalies."""
+        cfg = await self.repo.get_config()
+        slot = cfg.llm_config.helper
+        if not slot.is_configured:
+            return None
+        base_asset = symbol.upper().replace("USDT", "") or symbol.upper()
+        try:
+            quick_headlines = await self.news_worker.fetch_symbol_search_headlines(
+                f"{base_asset} crypto when:2h", limit=5
+            )
+        except Exception:
+            quick_headlines = []
+
+        parts = [
+            f"Current UTC Time: {utc_now_iso()}",
+            f"Symbol: {symbol.upper()}",
+            f"Detected Market Anomaly: {anomaly_summary}",
+        ]
+        if quick_headlines:
+            parts.append("Quick RSS Search Hints:\n" + "\n".join(f"- {h}" for h in quick_headlines))
+        prompt = "\n".join(parts)
+
+        try:
+            res = await asyncio.wait_for(
+                self.llm_router.invoke_structured(
+                    slot,
+                    HELPER_ANOMALY_RECON_SYSTEM_PROMPT,
+                    prompt,
+                    NewsHazardOutput,
+                    temperature=0.1,
+                    enable_web_search=True,
+                ),
+                timeout=45.0,
+            )
+        except Exception as exc:
+            logger.warning("Anomaly flash web recon failed (fail-open) for %s: %s", symbol, exc)
+            return None
+
+        log_id = await self.repo.insert_decision_log(
+            mode=cfg.execution_mode,
+            role=DecisionRole.HELPER_NEWS.value,
+            trigger_type="ANOMALY_WEB_RECON",
+            trigger_summary=anomaly_summary,
+            model_name=res.model_name,
+            market_assessment=res.parsed.hazard_level if res.parsed else None,
+            inner_monologue=res.parsed.summary if res.parsed else res.error,
+            prompt_tokens=res.prompt_tokens,
+            completion_tokens=res.completion_tokens,
+            cached_tokens=res.cached_tokens,
+            cost_usd=res.cost_usd,
+            latency_ms=res.latency_ms,
+            status=res.status,
+        )
+        await self._emit(
+            "decision_log",
+            {
+                "id": log_id,
+                "mode": cfg.execution_mode.value,
+                "role": DecisionRole.HELPER_NEWS.value,
+                "trigger_type": "ANOMALY_WEB_RECON",
+                "trigger_summary": anomaly_summary,
+                "model_name": res.model_name,
+                "market_assessment": res.parsed.hazard_level if res.parsed else None,
+                "inner_monologue": res.parsed.summary if res.parsed else res.error,
+                "cost_usd": res.cost_usd,
+                "latency_ms": res.latency_ms,
+                "status": res.status,
+                "created_at": utc_now_iso(),
+            },
+        )
+        if res.parsed is None:
+            return None
+
+        self.news_worker.state = MacroHazardState(
+            hazard_level=HazardLevel(res.parsed.hazard_level),
+            summary=res.parsed.summary,
+            next_high_impact_event=res.parsed.next_high_impact_event,
+            minutes_to_event=res.parsed.minutes_to_event,
+            fear_greed_index=self.news_worker.state.fear_greed_index,
+            fear_greed_label=self.news_worker.state.fear_greed_label,
+            confidence=res.parsed.confidence,
+            updated_at=utc_now_iso(),
+        )
+        return f"Helper Web Recon [{res.parsed.hazard_level}]: {res.parsed.summary}"
 
     async def _on_mark_price_tick(
         self, symbol: str, mark_price: Decimal, best_bid: Decimal, best_ask: Decimal
@@ -374,7 +494,7 @@ class TradingOrchestrator:
                 await self.repo.upsert_alert(a)
                 self.scheduler.enqueue(
                     TriggerType.PRICE_WATCH_HIT,
-                    f"价格闹钟触发: {a.symbol} @ {mark_price} ({a.intent_note})",
+                    f"Price alert triggered: {a.symbol} @ {mark_price} ({a.intent_note})",
                     symbol=a.symbol,
                     dedup_key=a.id,
                 )
@@ -392,9 +512,9 @@ class TradingOrchestrator:
                 o.order_purpose == OrderPurpose.ENTRY for o in await broker.get_open_orders()
             )
             if has_activity and interval == "15m":
-                self.scheduler.enqueue(TriggerType.ADAPTIVE_HEARTBEAT, "15m 持仓/挂单复核心跳")
+                self.scheduler.enqueue(TriggerType.ADAPTIVE_HEARTBEAT, "15m active position / pending order review heartbeat")
             elif not has_activity and interval == "1h":
-                self.scheduler.enqueue(TriggerType.ADAPTIVE_HEARTBEAT, "1H 空仓巡检心跳")
+                self.scheduler.enqueue(TriggerType.ADAPTIVE_HEARTBEAT, "1h flat-portfolio market scan heartbeat")
 
     async def _detect_anomaly(self, symbol: str, candle: Candle) -> None:
         candles = self.cache.get_candles(symbol, "15m")
@@ -409,15 +529,15 @@ class TradingOrchestrator:
 
         reasons: list[str] = []
         if avg_range > 0 and cur_range > 2.0 * avg_range:
-            reasons.append(f"15m 振幅 {cur_range:.2f} > 2x 均值")
+            reasons.append(f"15m range {cur_range:.2f} > 2x avg")
         if avg_vol > 0 and candle.volume > 3.0 * avg_vol:
-            reasons.append("15m 成交量 > 3x MA20")
+            reasons.append("15m volume > 3x MA20")
         if oi_chg > 3.0:
-            reasons.append(f"15m OI 变动 {oi_chg:.1f}%")
+            reasons.append(f"15m OI change {oi_chg:.1f}%")
         if reasons:
             self.scheduler.enqueue(
                 TriggerType.VOLATILITY_OI_ANOMALY,
-                f"{symbol} 异动: {', '.join(reasons)}",
+                f"{symbol} anomaly: {', '.join(reasons)}",
                 symbol=symbol,
             )
 
