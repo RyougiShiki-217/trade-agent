@@ -2,6 +2,8 @@ data/
 *.db
 *.db-wal
 *.db-shm
+*.pid
+*.log
 .master.key
 .jwt.key
 .env

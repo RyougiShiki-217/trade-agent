@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.cognitive.llm_router import LLMRouter, resolve_agy_binary
+from app.cognitive.llm_router import LLMRouter, normalize_agy_model, resolve_agy_binary
 from app.cognitive.reflection_worker import ReflectionWorker
 from app.config import SecretBox
 from app.db.database import Database
@@ -38,7 +38,8 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-stdin_text = sys.stdin.read()
+prompt_arg = next((a[3:] for a in args if a.startswith("-p=")), "")
+stdin_text = prompt_arg + sys.stdin.read()
 Path({str(record_file)!r}).write_text(json.dumps({{
     "args": args,
     "headless_env": os.environ.get("AGY_CLI_NONINTERACTIVE_HEADLESS"),
@@ -105,7 +106,7 @@ print(json.dumps(envelope, ensure_ascii=False))
     assert "json" in captured["args"]
     assert "--sandbox" in captured["args"]
     assert "--model" in captured["args"]
-    assert "gemini-4-carbon" in captured["args"]
+    assert "gemini-4-carbon-high" in captured["args"]
     assert captured["stdin_has_system"] is True
     assert captured["stdin_has_payload"] is True
     assert captured["cwd_entries"] == ["schema.json"]
@@ -247,3 +248,44 @@ print(json.dumps({
         assert ping["reply"] == "agy-pong"
         assert ping["prompt_tokens"] == 42
         assert ping["completion_tokens"] == 12
+
+
+def test_resolve_agy_minimal_path_and_model_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_mock_agy(
+        tmp_path / "mock_agy_models",
+        """
+import sys
+if len(sys.argv) > 1 and sys.argv[1] == "models":
+    print("gemini-4-carbon-high          Gemini Carbon (High)")
+    print("gemini-4-hydrogen-low         Gemini Hydrogen (Low)")
+    sys.exit(0)
+print('{"status":"SUCCESS","structured_output":{"ok":true,"reply":"ok"}}')
+""",
+    )
+    assert normalize_agy_model("gemini-4-carbon") == "gemini-4-carbon-high"
+    assert normalize_agy_model("gemini-4-hydrogen") == "gemini-4-hydrogen-low"
+    assert normalize_agy_model("gemini-4-neon") == "gemini-4-neon-high"
+    assert normalize_agy_model("default") == ""
+
+    # Even with stripped PATH and broken HOME="/", /root/.local/bin/agy or explicit path still resolves
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("HOME", "/")
+    assert resolve_agy_binary(str(fake_agy)) == str(fake_agy)
+    # Default probe should also succeed if /root/.local/bin/agy exists on this machine
+    if Path("/root/.local/bin/agy").is_file():
+        assert resolve_agy_binary(None) == "/root/.local/bin/agy"
+
+    monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "testpass123")
+    app = create_app(db_path=tmp_path / "status_agy.db", data_dir=tmp_path, offline=True)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"password": "testpass123"}).status_code == 200
+        r = client.get(f"/api/config/agy-status?path={fake_agy}")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["detected"] is True
+        assert data["path"] == str(fake_agy)
+        model_ids = [m["id"] for m in data["models"]]
+        assert "gemini-4-carbon-high" in model_ids
+        assert "gemini-4-hydrogen-low" in model_ids

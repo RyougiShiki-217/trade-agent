@@ -139,9 +139,12 @@ def run_server(
 ) -> None:
     """Launch Uvicorn (--workers 1) on the first available port starting from `start_port`."""
     sock, actual_port = bind_available_socket(host=host, start_port=start_port, max_tries=max_tries)
-    active_port_file = get_data_dir() / ".active_port"
+    data_dir = get_data_dir()
+    active_port_file = data_dir / ".active_port"
+    pid_file = data_dir / ".server.pid"
     try:
         active_port_file.write_text(str(actual_port), encoding="utf-8")
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
         if actual_port != start_port:
             logger.warning(
                 "端口 %d 已被占用，已自动递增切换至可用端口 %d", start_port, actual_port
@@ -153,6 +156,7 @@ def run_server(
     finally:
         sock.close()
         active_port_file.unlink(missing_ok=True)
+        pid_file.unlink(missing_ok=True)
 
 
 def main() -> None:

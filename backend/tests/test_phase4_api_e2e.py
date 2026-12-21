@@ -224,3 +224,90 @@ def test_cli_launcher_skips_occupied_port(tmp_path: Path) -> None:
             proc.kill()
         blocker.close()
         assert proc.returncode is not None
+
+
+def test_start_daemon_and_stop_script(tmp_path: Path) -> None:
+    import os
+    import socket
+    import subprocess
+    import time
+    import urllib.request
+
+    root_dir = Path(__file__).resolve().parents[2]
+    start_sh = root_dir / "start.sh"
+    stop_sh = root_dir / "stop.sh"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    env = os.environ.copy()
+    env["TRADE_AGENT_DATA_DIR"] = str(tmp_path)
+    env["TRADE_AGENT_DB_PATH"] = str(tmp_path / "daemon.db")
+    env["TRADE_AGENT_OFFLINE"] = "1"
+    env["ADMIN_INITIAL_PASSWORD"] = "testpass123"
+
+    pid_file = tmp_path / ".server.pid"
+    port_file = tmp_path / ".active_port"
+
+    try:
+        r_start = subprocess.run(
+            [str(start_sh), "-d", "--host", "127.0.0.1", "--port", str(free_port)],
+            cwd=str(root_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        assert "后台启动" in r_start.stdout
+        assert pid_file.exists() and port_file.exists()
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        chosen_port = int(port_file.read_text(encoding="utf-8").strip())
+
+        healthy = False
+        for _ in range(40):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{chosen_port}/healthz", timeout=1) as resp:
+                    if resp.status == 200:
+                        healthy = True
+                        break
+            except Exception:
+                time.sleep(0.1)
+        assert healthy
+
+        r_stop = subprocess.run(
+            [str(stop_sh)],
+            cwd=str(root_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        assert "已停止" in r_stop.stdout
+        assert not pid_file.exists() and not port_file.exists()
+        # Verify process exited (allow zombie 'Z' in minimal PID namespaces without subreaper)
+        try:
+            os.kill(pid, 0)
+            stat_path = Path(f"/proc/{pid}/stat")
+            assert stat_path.exists() and stat_path.read_text(encoding="utf-8").split()[2] == "Z"
+        except ProcessLookupError:
+            pass
+        with pytest.raises(Exception):
+            urllib.request.urlopen(f"http://127.0.0.1:{chosen_port}/healthz", timeout=1)
+
+        # Idempotent second stop exits cleanly
+        r_stop2 = subprocess.run(
+            [str(stop_sh)],
+            cwd=str(root_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert "未在运行" in r_stop2.stdout
+    finally:
+        if pid_file.exists():
+            subprocess.run([str(stop_sh), "-f"], cwd=str(root_dir), env=env, check=False)

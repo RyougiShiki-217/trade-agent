@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import pwd
 import re
 import shutil
 import tempfile
@@ -58,17 +59,68 @@ def _calc_cost(slot: LLMProviderSlot, prompt_tokens: int, completion_tokens: int
     )
 
 
+AGY_MODEL_ALIASES: dict[str, str] = {
+    "gemini-4-carbon": "gemini-4-carbon-high",
+    "gemini-4-neon": "gemini-4-neon-high",
+    "gemini-4-hydrogen": "gemini-4-hydrogen-low",
+    "gemini-helium": "gemini-helium-medium",
+}
+
+AGY_DEFAULT_MODELS: list[dict[str, str]] = [
+    {"id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)"},
+    {"id": "gemini-4-carbon-medium", "label": "Gemini Carbon (Medium)"},
+    {"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"},
+    {"id": "gemini-4-neon-xhigh", "label": "Gemini Neon (XHigh)"},
+    {"id": "gemini-4-hydrogen-low", "label": "Gemini Hydrogen (Low)"},
+    {"id": "gemini-4-hydrogen-medium", "label": "Gemini Hydrogen (Medium)"},
+    {"id": "gemini-4-hydrogen-high", "label": "Gemini Hydrogen (High)"},
+    {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
+    {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
+]
+
+
+def _real_user_home() -> Path:
+    try:
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_dir and pw_dir != "/":
+            return Path(pw_dir)
+    except Exception:
+        pass
+    if os.getuid() == 0:
+        return Path("/root")
+    return Path.home()
+
+
+def normalize_agy_model(model: str | None) -> str:
+    raw = (model or "").strip()
+    if not raw or raw.lower() in {"default", "auto"}:
+        return ""
+    return AGY_MODEL_ALIASES.get(raw.lower(), raw)
+
+
 def resolve_agy_binary(configured_path: str | None = None) -> str | None:
-    """Resolve the local Antigravity CLI (`agy`) executable path."""
+    """Resolve the local Antigravity CLI (`agy`) executable path even in minimal PATH/HOME."""
+    real_home = _real_user_home()
+
+    def _is_exec(path_obj: Path) -> bool:
+        try:
+            return path_obj.is_file() and os.access(path_obj, os.X_OK)
+        except OSError:
+            return False
+
     if configured_path:
         cleaned = configured_path.strip()
-        if cleaned and not cleaned.startswith(("http://", "https://")):
+        if cleaned and cleaned != "agy" and not cleaned.startswith(("http://", "https://")):
             found = shutil.which(cleaned)
             if found:
                 return found
             cand = Path(cleaned).expanduser()
-            if cand.is_file() and os.access(cand, os.X_OK):
+            if _is_exec(cand):
                 return str(cand)
+            if cleaned.startswith("~/"):
+                alt = real_home / cleaned[2:]
+                if _is_exec(alt):
+                    return str(alt)
 
     env_bin = os.environ.get("AGY_CLI_BIN", "").strip()
     if env_bin:
@@ -76,23 +128,103 @@ def resolve_agy_binary(configured_path: str | None = None) -> str | None:
         if found:
             return found
         cand = Path(env_bin).expanduser()
-        if cand.is_file() and os.access(cand, os.X_OK):
+        if _is_exec(cand):
             return str(cand)
 
-    which_agy = shutil.which("agy")
+    path_parts = [
+        os.environ.get("PATH", ""),
+        str(real_home / ".local" / "bin"),
+        "/root/.local/bin",
+        str(real_home / ".bun" / "bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+    ]
+    search_path = os.pathsep.join(p for p in path_parts if p)
+    which_agy = shutil.which("agy", path=search_path)
     if which_agy:
         return which_agy
 
-    for raw_path in (
-        "~/.local/bin/agy",
-        "~/.gemini/antigravity-cli/bin/agy",
-        "~/.antigravity/bin/agy",
-        "/usr/local/bin/agy",
-    ):
-        cand = Path(raw_path).expanduser()
-        if cand.is_file() and os.access(cand, os.X_OK):
+    candidates: list[Path] = [
+        real_home / ".local" / "bin" / "agy",
+        Path("~/.local/bin/agy").expanduser(),
+        Path("/root/.local/bin/agy"),
+        real_home / ".gemini" / "antigravity-cli" / "bin" / "agy",
+        Path("/root/.gemini/antigravity-cli/bin/agy"),
+        real_home / ".antigravity" / "bin" / "agy",
+        Path("/usr/local/bin/agy"),
+        Path("/usr/bin/agy"),
+        Path("/opt/antigravity/bin/agy"),
+    ]
+    try:
+        home_dir = Path("/home")
+        if home_dir.is_dir():
+            for entry in sorted(home_dir.iterdir()):
+                candidates.append(entry / ".local" / "bin" / "agy")
+    except OSError:
+        pass
+
+    for cand in candidates:
+        if _is_exec(cand):
             return str(cand)
     return None
+
+
+def resolve_agy_home(agy_bin: str | None = None) -> str:
+    """Return a valid HOME directory containing `.gemini` for headless `agy` execution."""
+    env_home = os.environ.get("HOME", "").strip()
+    if env_home and env_home != "/" and (Path(env_home) / ".gemini").exists():
+        return env_home
+    if agy_bin:
+        p = Path(agy_bin).resolve()
+        # Handle <home>/.local/bin/agy
+        if len(p.parents) >= 3 and p.parents[1].name == "bin" and p.parents[2].name == ".local":
+            inferred = p.parents[3] if len(p.parents) >= 4 else p.parents[2]
+            if (inferred / ".gemini").exists():
+                return str(inferred)
+    real_home = _real_user_home()
+    if (real_home / ".gemini").exists():
+        return str(real_home)
+    if Path("/root/.gemini").exists():
+        return "/root"
+    return str(real_home)
+
+
+async def list_agy_models(configured_path: str | None = None) -> list[dict[str, str]]:
+    """Query `agy models` for live model IDs, falling back to AGY_DEFAULT_MODELS."""
+    agy_bin = resolve_agy_binary(configured_path)
+    if not agy_bin:
+        return list(AGY_DEFAULT_MODELS)
+    env = os.environ.copy()
+    env["HOME"] = resolve_agy_home(agy_bin)
+    env["PATH"] = f"{Path(agy_bin).parent}{os.pathsep}{env.get('PATH', '')}"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            agy_bin,
+            "models",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        try:
+            stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            proc.kill()
+            await proc.wait()
+            return list(AGY_DEFAULT_MODELS)
+        if proc.returncode != 0:
+            return list(AGY_DEFAULT_MODELS)
+        text = stdout_b.decode("utf-8", errors="replace").replace("\r", "\n")
+        models: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for line in text.splitlines():
+            clean = line.strip()
+            m = re.match(r"^([a-z0-9][a-z0-9._-]+)\s{2,}(.+)$", clean)
+            if m and m.group(1) not in seen:
+                seen.add(m.group(1))
+                models.append({"id": m.group(1), "label": m.group(2).strip()})
+        return models or list(AGY_DEFAULT_MODELS)
+    except Exception:
+        return list(AGY_DEFAULT_MODELS)
 
 
 class LLMRouter:
@@ -271,25 +403,31 @@ class LLMRouter:
             "重要运行约束：你当前作为纯量化交易推理引擎在无头模式运行，"
             "禁止调用任何文件读写、搜索或终端命令工具，仅依据下方系统规则与输入数据直接输出合法 JSON。"
         )
-        combined_stdin = (
-            f"### SYSTEM INSTRUCTIONS\n{system_prompt}\n\n### INPUT PAYLOAD\n{user_prompt}\n"
-        ).encode("utf-8")
+        full_prompt = (
+            f"{instruction}\n\n"
+            f"### SYSTEM INSTRUCTIONS\n{system_prompt}\n\n"
+            f"### INPUT PAYLOAD\n{user_prompt}\n"
+        )
+        combined_stdin = b""
 
         env = os.environ.copy()
         env["AGY_CLI_NONINTERACTIVE_HEADLESS"] = "true"
+        env["HOME"] = resolve_agy_home(agy_bin)
+        env["PATH"] = f"{Path(agy_bin).parent}{os.pathsep}{env.get('PATH', '')}"
         timeout = max(self.timeout_sec, 120.0)
-        model_arg = slot.model.strip() if slot.model else ""
-        use_model = model_arg and model_arg.lower() not in {"default", "auto", ""}
+        model_arg = normalize_agy_model(slot.model)
+        use_model = bool(model_arg)
 
         with tempfile.TemporaryDirectory(prefix="ta_agy_") as tmp_cwd:
             schema_file = Path(tmp_cwd) / "schema.json"
             schema_file.write_text(
                 json.dumps(schema.model_json_schema(), ensure_ascii=False), encoding="utf-8"
             )
+            # Attach the full prompt directly to -p=... because agy 1.6.1 ignores stdin when -p is non-empty.
             cmd = [
                 agy_bin,
-                "-p",
-                instruction,
+                f"-p={full_prompt}",
+                "--disable-slash-commands",
                 "--output-format",
                 "json",
                 "--json-schema",
@@ -306,9 +444,16 @@ class LLMRouter:
                 err_low = stderr_text.lower()
                 if any(
                     tok in err_low
-                    for tok in ("--json-schema", "--sandbox", "unknown flag", "unknown option", "unrecognized")
+                    for tok in (
+                        "--json-schema",
+                        "--sandbox",
+                        "--disable-slash-commands",
+                        "unknown flag",
+                        "unknown option",
+                        "unrecognized",
+                    )
                 ):
-                    fallback_cmd = [agy_bin, "-p", instruction, "--output-format", "json"]
+                    fallback_cmd = [agy_bin, f"-p={full_prompt}", "--output-format", "json"]
                     if use_model:
                         fallback_cmd.extend(["--model", model_arg])
                     rc, stdout_text, stderr_text = await self._run_agy_subprocess(

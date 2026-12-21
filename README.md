@@ -28,6 +28,10 @@ cp .env.example .env
 # 推荐：一键启动（若缺少前端 dist 会自动构建，8000 被占用自动递增至可用端口）
 ADMIN_INITIAL_PASSWORD=your_strong_pass ./start.sh
 
+# 后台守护模式启动 & 优雅停止
+ADMIN_INITIAL_PASSWORD=your_strong_pass ./start.sh -d
+./stop.sh            # 优雅停止（保留交易所端已有持仓与止损单；支持 --docker / -f）
+
 # 或手动启动（保持单进程 workers=1，同样支持端口被占用自动递增）
 cd frontend && bun install && bun run build && cd ..
 cd backend

@@ -22,29 +22,68 @@ export function SettingsTab({
   const [newPwd, setNewPwd] = useState("");
   const [saving, setSaving] = useState(false);
   const [testingRole, setTestingRole] = useState<"chief" | "helper" | null>(null);
+  const [probingAgy, setProbingAgy] = useState(false);
+  const [agyStatus, setAgyStatus] = useState<{
+    detected: boolean;
+    path: string | null;
+    auth_ready: boolean;
+    running_in_docker: boolean;
+    models: { id: string; label: string }[];
+  }>({
+    detected: Boolean(config.agy_cli_detected),
+    path: config.agy_cli_path || null,
+    auth_ready: Boolean(config.agy_auth_ready),
+    running_in_docker: Boolean(config.running_in_docker),
+    models: [],
+  });
+
+  const refreshAgyStatus = async (customPath?: string) => {
+    setProbingAgy(true);
+    try {
+      const candidate =
+        customPath !== undefined
+          ? customPath
+          : chief.provider === "agy_cli" && chief.base_url && chief.base_url !== "agy"
+            ? chief.base_url
+            : "";
+      const qs = candidate ? `?path=${encodeURIComponent(candidate)}` : "";
+      const res = await apiFetch(`/api/config/agy-status${qs}`);
+      setAgyStatus(res);
+    } catch {
+      // ignore probe errors silently on mount
+    } finally {
+      setProbingAgy(false);
+    }
+  };
+
+  useEffect(() => {
+    refreshAgyStatus("");
+  }, []);
 
   const onProviderChange = (role: "chief" | "helper", newProvider: string) => {
     const cur = role === "chief" ? chief : helper;
     const setter = role === "chief" ? setChief : setHelper;
     if (newProvider === "agy_cli") {
-      const defaultModel = role === "chief" ? "gemini-4-carbon" : "gemini-4-hydrogen";
+      const defaultModel = role === "chief" ? "gemini-4-carbon-high" : "gemini-4-hydrogen-low";
       const replaceModel =
         !cur.model ||
-        (role === "chief" && cur.model === "gpt-4o") ||
-        (role === "helper" && cur.model === "gpt-4o-mini");
+        cur.model === "gpt-4o" ||
+        cur.model === "gpt-4o-mini" ||
+        cur.model === "gemini-4-carbon" ||
+        cur.model === "gemini-4-hydrogen";
       setter({
         ...cur,
         provider: newProvider,
         model: replaceModel ? defaultModel : cur.model,
-        base_url: "agy",
+        base_url: agyStatus.path || "agy",
         input_cost_per_1m: 0,
         output_cost_per_1m: 0,
       });
-    } else if (newProvider === "openai" && cur.base_url === "agy") {
+    } else if (newProvider === "openai" && (cur.base_url === "agy" || cur.base_url.endsWith("/agy"))) {
       setter({ ...cur, provider: newProvider, base_url: "https://api.openai.com/v1" });
-    } else if (newProvider === "anthropic" && cur.base_url === "agy") {
+    } else if (newProvider === "anthropic" && (cur.base_url === "agy" || cur.base_url.endsWith("/agy"))) {
       setter({ ...cur, provider: newProvider, base_url: "https://api.anthropic.com" });
-    } else if (newProvider === "gemini" && cur.base_url === "agy") {
+    } else if (newProvider === "gemini" && (cur.base_url === "agy" || cur.base_url.endsWith("/agy"))) {
       setter({ ...cur, provider: newProvider, base_url: "https://generativelanguage.googleapis.com" });
     } else {
       setter({ ...cur, provider: newProvider });
@@ -228,12 +267,38 @@ export function SettingsTab({
       <div className="card">
         <div className="card-title">
           <span>大模型路由配置（支持 API Key 与本地 agy 免 Key 模式）</span>
-          {config.agy_cli_detected ? (
-            <span className="badge badge-green">已检测到本机 agy: {config.agy_cli_path}</span>
-          ) : (
-            <span className="badge badge-amber">未在 PATH 中检测到 agy</span>
-          )}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            {agyStatus.detected ? (
+              <span className="badge badge-green">
+                已检测到本机 agy: {agyStatus.path}
+                {agyStatus.auth_ready ? " (已登录)" : " (请先在终端执行 agy login)"}
+              </span>
+            ) : agyStatus.running_in_docker ? (
+              <span className="badge badge-red">
+                当前运行在 Docker 容器内，未挂载宿主机 agy（请改用宿主机 ./start.sh 启动）
+              </span>
+            ) : (
+              <span className="badge badge-amber">
+                未检测到 agy（可在下方填写绝对路径如 /root/.local/bin/agy 后点重新检测）
+              </span>
+            )}
+            <button
+              className="btn"
+              disabled={probingAgy}
+              onClick={() => refreshAgyStatus()}
+            >
+              <RefreshCcw size={12} /> {probingAgy ? "检测中..." : "重新检测 agy"}
+            </button>
+          </div>
         </div>
+
+        <datalist id="agy-model-options">
+          {agyStatus.models.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label}
+            </option>
+          ))}
+        </datalist>
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "6px 0 10px" }}>
           <h4 style={{ margin: 0, fontSize: 13 }}>主操盘手 (Chief Trader)</h4>
@@ -258,9 +323,10 @@ export function SettingsTab({
           <div className="field">
             <label>Model</label>
             <input
+              list={chief.provider === "agy_cli" ? "agy-model-options" : undefined}
               value={chief.model}
               onChange={(e) => setChief({ ...chief, model: e.target.value })}
-              placeholder={chief.provider === "agy_cli" ? "gemini-4-carbon / gemini-4-neon / default" : ""}
+              placeholder={chief.provider === "agy_cli" ? "gemini-4-carbon-high / gemini-4-neon-high" : ""}
             />
           </div>
           <div className="field">
@@ -311,9 +377,10 @@ export function SettingsTab({
           <div className="field">
             <label>Model</label>
             <input
+              list={helper.provider === "agy_cli" ? "agy-model-options" : undefined}
               value={helper.model}
               onChange={(e) => setHelper({ ...helper, model: e.target.value })}
-              placeholder={helper.provider === "agy_cli" ? "gemini-4-hydrogen / default" : ""}
+              placeholder={helper.provider === "agy_cli" ? "gemini-4-hydrogen-low / default" : ""}
             />
           </div>
           <div className="field">

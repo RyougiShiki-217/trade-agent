@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
@@ -18,7 +19,12 @@ from app.api.auth import (
     extract_token_from_ws,
     require_auth,
 )
-from app.cognitive.llm_router import resolve_agy_binary
+from app.cognitive.llm_router import (
+    AGY_DEFAULT_MODELS,
+    list_agy_models,
+    resolve_agy_binary,
+    resolve_agy_home,
+)
 from app.config import SecretBox, hash_password
 from app.domain.enums import CapitalMode, ExecutionMode, OrderPurpose, ThesisStatus
 from app.domain.models import D, LLMConfig, LLMProviderSlot, RiskParams
@@ -438,8 +444,12 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
     bn_sec = box.decrypt(cfg.binance_api_secret_enc) if cfg.binance_api_secret_enc else ""
     c_key = box.decrypt(chief.api_key_enc) if chief.api_key_enc else ""
     h_key = box.decrypt(helper.api_key_enc) if helper.api_key_enc else ""
-    chief_agy = resolve_agy_binary(chief.base_url if chief.is_keyless else None)
+    chief_agy = resolve_agy_binary(chief.base_url) if chief.is_keyless else None
     default_agy = resolve_agy_binary(None)
+    resolved_agy = chief_agy or default_agy
+    agy_auth_ready = bool(
+        resolved_agy and (Path(resolve_agy_home(resolved_agy)) / ".gemini" / "antigravity-cli").exists()
+    )
     return {
         "engine_state": cfg.engine_state.value,
         "execution_mode": cfg.execution_mode.value,
@@ -447,8 +457,10 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
         "initial_principal_usdt": float(cfg.initial_principal_usdt),
         "whitelist_symbols": cfg.whitelist_symbols,
         "risk_params": cfg.risk_params.to_dict(),
-        "agy_cli_detected": bool(default_agy or chief_agy),
-        "agy_cli_path": default_agy or chief_agy,
+        "agy_cli_detected": bool(resolved_agy),
+        "agy_cli_path": resolved_agy,
+        "agy_auth_ready": agy_auth_ready,
+        "running_in_docker": Path("/.dockerenv").exists(),
         "llm_config": {
             "chief": {
                 "provider": chief.provider,
@@ -476,6 +488,25 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
         "binance_api_key_masked": box.mask_secret(bn_key),
         "has_binance_credentials": bool(bn_key and bn_sec),
         "updated_at": cfg.updated_at,
+    }
+
+
+@router.get("/api/config/agy-status")
+async def agy_status(
+    path: str | None = Query(default=None),
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    resolved = resolve_agy_binary(path)
+    auth_ready = bool(
+        resolved and (Path(resolve_agy_home(resolved)) / ".gemini" / "antigravity-cli").exists()
+    )
+    models = await list_agy_models(path) if resolved else AGY_DEFAULT_MODELS
+    return {
+        "detected": bool(resolved),
+        "path": resolved,
+        "auth_ready": auth_ready,
+        "running_in_docker": Path("/.dockerenv").exists(),
+        "models": models,
     }
 
 
