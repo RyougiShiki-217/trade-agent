@@ -1,0 +1,129 @@
+"""Domain enumerations matching docs/ARCHITECTURE.md."""
+
+from enum import Enum
+
+
+class EngineState(str, Enum):
+    STOPPED = "STOPPED"
+    RECONCILING = "RECONCILING"
+    RUNNING = "RUNNING"
+    PAUSED_NO_NEW_ENTRIES = "PAUSED_NO_NEW_ENTRIES"
+    COOLDOWN_DAILY_LOSS = "COOLDOWN_DAILY_LOSS"
+    HALTED_CIRCUIT_BREAKER = "HALTED_CIRCUIT_BREAKER"
+
+
+class ExecutionMode(str, Enum):
+    PAPER = "PAPER"
+    LIVE = "LIVE"
+
+
+class CapitalMode(str, Enum):
+    COMPOUND = "COMPOUND"
+    SIMPLE = "SIMPLE"
+
+
+class Side(str, Enum):
+    LONG = "LONG"
+    SHORT = "SHORT"
+
+
+class OrderSide(str, Enum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class PositionStatus(str, Enum):
+    OPEN = "OPEN"
+    CLOSED = "CLOSED"
+    LIQUIDATED = "LIQUIDATED"
+    CLOSED_EXTERNAL = "CLOSED_EXTERNAL"
+
+
+class ThesisStatus(str, Enum):
+    PENDING = "PENDING"
+    ACTIVE = "ACTIVE"
+    CLOSED = "CLOSED"
+    CANCELLED = "CANCELLED"
+
+
+class OrderPurpose(str, Enum):
+    ENTRY = "ENTRY"
+    STOP_LOSS = "STOP_LOSS"
+    TAKE_PROFIT = "TAKE_PROFIT"
+    PARTIAL_CLOSE = "PARTIAL_CLOSE"
+    CLOSE = "CLOSE"
+    ROLLBACK = "ROLLBACK"
+
+
+class OrderType(str, Enum):
+    MARKET = "MARKET"
+    LIMIT = "LIMIT"
+    STOP_MARKET = "STOP_MARKET"
+    TAKE_PROFIT_MARKET = "TAKE_PROFIT_MARKET"
+
+
+class OrderStatus(str, Enum):
+    NEW = "NEW"
+    PARTIALLY_FILLED = "PARTIALLY_FILLED"
+    FILLED = "FILLED"
+    CANCELLED = "CANCELLED"
+    EXPIRED = "EXPIRED"
+    REJECTED = "REJECTED"
+
+
+class AlertDirection(str, Enum):
+    ABOVE = "ABOVE"
+    BELOW = "BELOW"
+    ENTER_ZONE = "ENTER_ZONE"
+
+
+class AlertStatus(str, Enum):
+    ACTIVE = "ACTIVE"
+    TRIGGERED = "TRIGGERED"
+    EXPIRED = "EXPIRED"
+    DELETED = "DELETED"
+
+
+class TriggerType(str, Enum):
+    ORDER_FILL_OR_CLOSE = "ORDER_FILL_OR_CLOSE"
+    MACRO_BLACK_SWAN = "MACRO_BLACK_SWAN"
+    PRICE_WATCH_HIT = "PRICE_WATCH_HIT"
+    VOLATILITY_OI_ANOMALY = "VOLATILITY_OI_ANOMALY"
+    ADAPTIVE_HEARTBEAT = "ADAPTIVE_HEARTBEAT"
+    MANUAL_WAKE = "MANUAL_WAKE"
+
+
+class ActionType(str, Enum):
+    OPEN_MARKET = "OPEN_MARKET"
+    PLACE_LIMIT_ENTRY = "PLACE_LIMIT_ENTRY"
+    MODIFY_TPSL = "MODIFY_TPSL"
+    PARTIAL_CLOSE = "PARTIAL_CLOSE"
+    CLOSE_POSITION = "CLOSE_POSITION"
+    CANCEL_PENDING_ORDER = "CANCEL_PENDING_ORDER"
+    UPSERT_PRICE_ALERT = "UPSERT_PRICE_ALERT"
+    DELETE_PRICE_ALERT = "DELETE_PRICE_ALERT"
+    WAIT_NO_ACTION = "WAIT_NO_ACTION"
+
+
+class AuditVerdict(str, Enum):
+    APPROVED = "APPROVED"
+    CLAMPED = "CLAMPED"
+    REJECTED = "REJECTED"
+
+
+class HazardLevel(str, Enum):
+    NORMAL = "NORMAL"
+    UPCOMING_HIGH_IMPACT_EVENT = "UPCOMING_HIGH_IMPACT_EVENT"
+    BLACK_SWAN_ALERT = "BLACK_SWAN_ALERT"
+
+
+class DecisionRole(str, Enum):
+    CHIEF_TRADER = "CHIEF_TRADER"
+    HELPER_NEWS = "HELPER_NEWS"
+    HELPER_REFLECTION = "HELPER_REFLECTION"
+
+
+class DrawdownStatus(str, Enum):
+    NORMAL = "NORMAL"
+    COOLDOWN_DAILY_LOSS = "COOLDOWN_DAILY_LOSS"
+    HALTED_CIRCUIT_BREAKER = "HALTED_CIRCUIT_BREAKER"

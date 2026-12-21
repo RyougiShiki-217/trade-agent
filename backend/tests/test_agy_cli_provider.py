@@ -1,0 +1,249 @@
+"""Tests for keyless Antigravity CLI (`agy_cli`) headless subprocess provider."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.cognitive.llm_router import LLMRouter, resolve_agy_binary
+from app.cognitive.reflection_worker import ReflectionWorker
+from app.config import SecretBox
+from app.db.database import Database
+from app.db.repositories import Repository
+from app.domain.enums import ExecutionMode, PositionStatus, Side, ThesisStatus
+from app.domain.models import D, LLMConfig, LLMProviderSlot, Position, TradeThesis, utc_now_iso
+from app.domain.schemas import TraderDecisionOutput
+from app.main import create_app
+
+
+def _write_mock_agy(path: Path, body: str) -> Path:
+    script = f"#!/usr/bin/env python3\n{body}\n"
+    path.write_text(script, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+@pytest.mark.asyncio
+async def test_agy_cli_structured_output_and_usage(tmp_path: Path) -> None:
+    record_file = tmp_path / "captured.json"
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+stdin_text = sys.stdin.read()
+Path({str(record_file)!r}).write_text(json.dumps({{
+    "args": args,
+    "headless_env": os.environ.get("AGY_CLI_NONINTERACTIVE_HEADLESS"),
+    "cwd_entries": os.listdir(os.getcwd()),
+    "stdin_has_system": "SYSTEM INSTRUCTIONS" in stdin_text,
+    "stdin_has_payload": "BTC snapshot" in stdin_text,
+}}), encoding="utf-8")
+
+# Verify schema.json exists when --json-schema is passed
+assert "--json-schema" in args
+schema_path = args[args.index("--json-schema") + 1]
+assert Path(schema_path).is_file()
+
+envelope = {{
+    "conversation_id": "conv-123",
+    "status": "SUCCESS",
+    "response": "ignored because structured_output wins",
+    "structured_output": {{
+        "market_assessment": "BTC trending up",
+        "inner_monologue": "Waiting for pullback entry",
+        "actions": [{{"action": "WAIT_NO_ACTION", "reason": "no setup"}}]
+    }},
+    "usage": {{
+        "input_tokens": 1200,
+        "output_tokens": 180,
+        "thinking_tokens": 50,
+        "cache_read_tokens": 300
+    }}
+}}
+print(json.dumps(envelope, ensure_ascii=False))
+""",
+    )
+
+    assert resolve_agy_binary(str(mock_agy)) == str(mock_agy)
+    # Leftover HTTP URL must not be treated as a binary path
+    assert resolve_agy_binary("https://api.openai.com/v1") != "https://api.openai.com/v1"
+
+    box = SecretBox(data_dir=tmp_path)
+    router = LLMRouter(box)
+    slot = LLMProviderSlot(
+        provider="agy_cli",
+        model="gemini-4-carbon",
+        base_url=str(mock_agy),
+        api_key_enc=None,
+        input_cost_per_1m=0.0,
+        output_cost_per_1m=0.0,
+    )
+    assert slot.is_keyless and slot.is_configured
+
+    res = await router.invoke_structured(
+        slot, "system prompt", "BTC snapshot", TraderDecisionOutput, temperature=0.2
+    )
+    assert res.status == "SUCCESS"
+    assert res.parsed is not None
+    assert res.parsed.actions[0].action == "WAIT_NO_ACTION"
+    assert res.prompt_tokens == 1200
+    assert res.completion_tokens == 230  # output_tokens + thinking_tokens
+    assert res.cached_tokens == 300
+    assert res.cost_usd == 0.0
+
+    captured = json.loads(record_file.read_text(encoding="utf-8"))
+    assert captured["headless_env"] == "true"
+    assert "--output-format" in captured["args"]
+    assert "json" in captured["args"]
+    assert "--sandbox" in captured["args"]
+    assert "--model" in captured["args"]
+    assert "gemini-4-carbon" in captured["args"]
+    assert captured["stdin_has_system"] is True
+    assert captured["stdin_has_payload"] is True
+    assert captured["cwd_entries"] == ["schema.json"]
+
+
+@pytest.mark.asyncio
+async def test_agy_cli_flag_fallback_and_reflection_keyless(tmp_path: Path) -> None:
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy_legacy",
+        """
+import json, sys
+args = sys.argv[1:]
+if "--json-schema" in args or "--sandbox" in args:
+    print("error: unknown flag --json-schema", file=sys.stderr)
+    sys.exit(2)
+# Return JSON wrapped inside response text
+resp_json = json.dumps({
+    "outcome_tag": "WIN_EXECUTED_WELL",
+    "what_worked": "Followed 4H trend",
+    "what_failed": "None",
+    "actionable_rule": "Keep trailing stops tight after 1R"
+}, ensure_ascii=False)
+print(json.dumps({
+    "status": "SUCCESS",
+    "response": f"```json\\n{resp_json}\\n```",
+    "usage": {"input_tokens": 500, "output_tokens": 90}
+}, ensure_ascii=False))
+""",
+    )
+
+    db = Database(tmp_path / "agy_ref.db")
+    await db.connect()
+    try:
+        repo = Repository(db)
+        box = SecretBox(data_dir=tmp_path)
+        await repo.update_config(
+            llm_config=LLMConfig(
+                chief=LLMProviderSlot(provider="agy_cli", model="default", base_url=str(mock_agy), api_key_enc=None),
+                helper=LLMProviderSlot(provider="agy_cli", model="default", base_url=str(mock_agy), api_key_enc=None, input_cost_per_1m=0, output_cost_per_1m=0),
+            )
+        )
+        now = utc_now_iso()
+        await repo.upsert_thesis(
+            TradeThesis(
+                id="th-agy",
+                mode=ExecutionMode.PAPER,
+                symbol="BTCUSDT",
+                side=Side.LONG,
+                status=ThesisStatus.CLOSED,
+                market_regime="TRENDING_UP",
+                htf_bias="BULLISH",
+                entry_logic="Test agy reflection",
+                invalidation_price=D("95000"),
+                tp_stages=[],
+                expected_horizon="4h",
+                confidence=0.7,
+                latest_management_note=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        pos = Position(
+            id="pos-agy",
+            thesis_id="th-agy",
+            mode=ExecutionMode.PAPER,
+            symbol="BTCUSDT",
+            side=Side.LONG,
+            status=PositionStatus.CLOSED,
+            leverage=5,
+            margin_mode="ISOLATED",
+            qty_open=D("0.01"),
+            qty_remaining=D("0"),
+            avg_entry_price=D("96000"),
+            avg_exit_price=D("98000"),
+            initial_stop_loss=D("95000"),
+            current_stop_loss=D("96100"),
+            liquidation_price=D("77000"),
+            margin_used_usdt=D("0"),
+            initial_risk_usdt=D("10"),
+            realized_pnl_usdt=D("19"),
+            r_multiple=D("1.9"),
+            close_reason="TP_HIT",
+            opened_at=now,
+            closed_at=now,
+        )
+        await repo.upsert_position(pos)
+
+        worker = ReflectionWorker(repo, LLMRouter(box))
+        ref = await worker.reflect_closed_position(pos)
+        assert ref.actionable_rule == "Keep trailing stops tight after 1R"
+        logs, total = await repo.list_decision_logs(ExecutionMode.PAPER)
+        assert total == 1
+        assert logs[0]["role"] == "HELPER_REFLECTION"
+        assert logs[0]["status"] == "SUCCESS"
+    finally:
+        await db.close()
+
+
+def test_api_config_and_test_llm_endpoint_with_agy_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "testpass123")
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy_ping",
+        """
+import json
+print(json.dumps({
+    "status": "SUCCESS",
+    "structured_output": {"ok": True, "reply": "agy-pong"},
+    "usage": {"input_tokens": 42, "output_tokens": 12}
+}))
+""",
+    )
+    app = create_app(db_path=tmp_path / "api_agy.db", data_dir=tmp_path, offline=True)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"password": "testpass123"}).status_code == 200
+
+        r_put = client.put(
+            "/api/config",
+            json={
+                "chief_llm": {
+                    "provider": "agy_cli",
+                    "model": "gemini-4-carbon",
+                    "base_url": str(mock_agy),
+                    "input_cost_per_1m": 0,
+                    "output_cost_per_1m": 0,
+                }
+            },
+        )
+        assert r_put.status_code == 200
+        cfg = r_put.json()
+        assert cfg["llm_config"]["chief"]["is_keyless"] is True
+        assert cfg["llm_config"]["chief"]["is_configured"] is True
+        assert cfg["agy_cli_detected"] is True
+        assert cfg["agy_cli_path"] == str(mock_agy)
+
+        r_ping = client.post("/api/config/test-llm", json={"role": "chief"})
+        assert r_ping.status_code == 200
+        ping = r_ping.json()
+        assert ping["ok"] is True
+        assert ping["reply"] == "agy-pong"
+        assert ping["prompt_tokens"] == 42
+        assert ping["completion_tokens"] == 12

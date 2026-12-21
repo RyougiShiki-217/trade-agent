@@ -1,0 +1,23 @@
+services:
+  trade-agent:
+    build: .
+    container_name: trade-agent
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+      # 若需在容器内使用 Antigravity CLI (agy 免 Key 模式)，可取消以下挂载注释：
+      # - ~/.gemini:/root/.gemini
+      # - /path/to/agy:/usr/local/bin/agy:ro
+    mem_limit: 768m
+    memswap_limit: 1536m
+    cpus: 1.5
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

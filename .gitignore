@@ -1,0 +1,13 @@
+data/
+*.db
+*.db-wal
+*.db-shm
+.master.key
+.jwt.key
+.env
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+node_modules/
+frontend/dist/

@@ -1,0 +1,552 @@
+"""Central TradingOrchestrator tying perception, scheduler, agent, risk, brokers, and WebSockets."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Awaitable, Callable
+
+from app.cognitive.llm_router import LLMRouter
+from app.cognitive.prompts import HELPER_NEWS_SYSTEM_PROMPT
+from app.cognitive.reflection_worker import ReflectionWorker
+from app.cognitive.trader_agent import TraderAgent
+from app.config import SecretBox, is_offline_mode
+from app.db.database import Database
+from app.db.repositories import Repository
+from app.domain.enums import (
+    AlertDirection,
+    AlertStatus,
+    DecisionRole,
+    DrawdownStatus,
+    EngineState,
+    ExecutionMode,
+    HazardLevel,
+    OrderPurpose,
+    ThesisStatus,
+    TriggerType,
+)
+from app.domain.models import D, EquitySnapshot, MacroHazardState, utc_now_iso
+from app.domain.schemas import NewsHazardOutput
+from app.execution.binance_live_broker import BinanceLiveBroker
+from app.execution.broker import IBroker
+from app.execution.paper_broker import PaperBroker
+from app.execution.reconciler import StateReconciler
+from app.perception.binance_ws import BinanceWebSocketHub, MarketDataCache
+from app.perception.context_builder import ContextBuilder
+from app.perception.derivatives_poller import DerivativesPoller
+from app.perception.indicators import Candle
+from app.perception.news_macro_worker import NewsMacroWorker
+from app.risk.risk_engine import RiskEngine
+from app.scheduler.wakeup_scheduler import WakeupEvent, WakeupScheduler
+
+logger = logging.getLogger(__name__)
+
+BroadcastFn = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+
+class TradingOrchestrator:
+    """Manages lifecycle, state machine, background loops, and dual-mode execution."""
+
+    def __init__(
+        self,
+        db: Database,
+        secret_box: SecretBox,
+        *,
+        broadcast: BroadcastFn | None = None,
+        offline: bool | None = None,
+        live_broker_override: BinanceLiveBroker | None = None,
+    ) -> None:
+        self.db = db
+        self.repo = Repository(db)
+        self.secret_box = secret_box
+        self.broadcast = broadcast
+        self.offline = is_offline_mode() if offline is None else offline
+
+        self.cache = MarketDataCache(["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+        self.context_builder = ContextBuilder(self.cache)
+        self.risk_engine = RiskEngine()
+        self.llm_router = LLMRouter(secret_box)
+        self.reflection_worker = ReflectionWorker(self.repo, self.llm_router)
+
+        self.scheduler = WakeupScheduler(self._handle_wakeup)
+        self.paper_broker = PaperBroker(
+            self.repo, self.cache, on_fill_or_close=self._on_fill_or_close
+        )
+        self.live_broker = live_broker_override or BinanceLiveBroker(self.repo, secret_box)
+        self.reconciler = StateReconciler(
+            self.repo, self.cache, self.reflection_worker, on_event=self._on_fill_or_close
+        )
+
+        self.ws_hub = BinanceWebSocketHub(
+            self.cache,
+            on_mark_price=self._on_mark_price_tick,
+            on_candle_close=self._on_candle_close,
+            offline=self.offline,
+        )
+        self.deriv_poller = DerivativesPoller(self.cache, offline=self.offline)
+        self.news_worker = NewsMacroWorker(
+            summarize_fn=self._summarize_news,
+            on_black_swan=self._on_black_swan,
+            offline=self.offline,
+        )
+
+        self.trader_agent = TraderAgent(
+            repo=self.repo,
+            cache=self.cache,
+            context_builder=self.context_builder,
+            llm_router=self.llm_router,
+            risk_engine=self.risk_engine,
+            reflection_worker=self.reflection_worker,
+            get_broker=self.current_broker_sync,
+            get_macro_state=lambda: self.news_worker.state,
+            broadcast=self._emit,
+        )
+
+        self._active_mode = ExecutionMode.PAPER
+        self._bg_task: asyncio.Task[None] | None = None
+        self._stop_bg = asyncio.Event()
+        self._last_snapshot_at: float = 0.0
+        self._last_reconcile_at: float = 0.0
+        self._last_prune_date: str = ""
+
+    def current_broker_sync(self) -> IBroker:
+        if self._active_mode == ExecutionMode.LIVE:
+            return self.live_broker
+        return self.paper_broker
+
+    async def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self.broadcast is not None:
+            try:
+                await self.broadcast(event_type, payload)
+            except Exception:
+                pass
+
+    async def startup(self) -> None:
+        cfg = await self.repo.get_config()
+        self._active_mode = cfg.execution_mode
+        for sym in cfg.whitelist_symbols:
+            self.cache.ensure_symbol(sym)
+        await self.paper_broker.initialize(cfg.whitelist_symbols)
+        await self.ws_hub.start()
+        await self.deriv_poller.start()
+        await self.news_worker.start()
+        self.scheduler.start()
+        self._stop_bg.clear()
+        self._bg_task = asyncio.create_task(self._maintenance_loop(), name="orchestrator-maint")
+        # Record initial snapshot if none exists for active mode
+        snaps = await self.repo.get_equity_history(cfg.execution_mode, limit=1)
+        if not snaps:
+            await self.record_equity_snapshot()
+
+    async def shutdown(self) -> None:
+        self._stop_bg.set()
+        if self._bg_task is not None:
+            self._bg_task.cancel()
+            try:
+                await self._bg_task
+            except asyncio.CancelledError:
+                pass
+            self._bg_task = None
+        await self.scheduler.stop()
+        await self.news_worker.stop()
+        await self.deriv_poller.stop()
+        await self.ws_hub.stop()
+
+    # ── Lifecycle Controls ───────────────────────────────────────────────────
+
+    async def start_engine(self) -> dict[str, Any]:
+        cfg = await self.repo.get_config()
+        self._active_mode = cfg.execution_mode
+        if cfg.engine_state == EngineState.HALTED_CIRCUIT_BREAKER:
+            raise RuntimeError("系统处于回撤熔断锁定状态，请先确认风险并手动解除熔断")
+
+        await self.repo.update_config(engine_state=EngineState.RECONCILING)
+        notes: list[str] = []
+        try:
+            if cfg.execution_mode == ExecutionMode.LIVE:
+                await self.live_broker.initialize(cfg.whitelist_symbols)
+                notes = await self.reconciler.reconcile_live(self.live_broker)
+            else:
+                await self.paper_broker.initialize(cfg.whitelist_symbols)
+            cfg = await self.repo.update_config(engine_state=EngineState.RUNNING, cooldown_until=None)
+        except Exception as exc:
+            await self.repo.update_config(engine_state=EngineState.PAUSED_NO_NEW_ENTRIES)
+            raise RuntimeError(f"对账或初始化失败，已降级为暂停开新仓: {exc}") from exc
+
+        await self._emit("engine_state", {"state": cfg.engine_state.value, "mode": cfg.execution_mode.value})
+        return {"state": cfg.engine_state.value, "notes": notes}
+
+    async def pause_engine(self) -> dict[str, Any]:
+        cfg = await self.repo.update_config(engine_state=EngineState.PAUSED_NO_NEW_ENTRIES)
+        await self._emit("engine_state", {"state": cfg.engine_state.value, "mode": cfg.execution_mode.value})
+        return {"state": cfg.engine_state.value}
+
+    async def stop_engine(self) -> dict[str, Any]:
+        cfg = await self.repo.update_config(engine_state=EngineState.STOPPED)
+        await self._emit("engine_state", {"state": cfg.engine_state.value, "mode": cfg.execution_mode.value})
+        return {"state": cfg.engine_state.value}
+
+    async def kill_switch(self, reason: str = "USER_KILL_SWITCH") -> dict[str, Any]:
+        cfg = await self.repo.get_config()
+        self._active_mode = cfg.execution_mode
+        broker = self.current_broker_sync()
+        closed = await broker.emergency_close_all(reason)
+        for o in closed:
+            if o.position_id:
+                pos = await self.repo.get_position(o.position_id)
+                if pos and pos.status.value != "OPEN":
+                    await self.reflection_worker.reflect_closed_position(pos)
+        cfg = await self.repo.update_config(engine_state=EngineState.STOPPED)
+        await self.record_equity_snapshot()
+        await self._emit("engine_state", {"state": cfg.engine_state.value, "mode": cfg.execution_mode.value})
+        return {"state": cfg.engine_state.value, "closed_orders": len(closed)}
+
+    async def reset_circuit_breaker(self) -> dict[str, Any]:
+        cfg = await self.repo.get_config()
+        broker = self.current_broker_sync()
+        bal = await broker.get_account_balance()
+        eq = self.risk_engine.compute_equity_state(
+            cfg.initial_principal_usdt, bal.realized_pnl, bal.unrealized_pnl, cfg.capital_mode
+        )
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        cfg = await self.repo.update_config(
+            engine_state=EngineState.PAUSED_NO_NEW_ENTRIES,
+            cooldown_until=None,
+            hwm_equity_usdt=eq.active_equity_usdt,
+            day_start_equity_usdt=eq.active_equity_usdt,
+            day_start_date_utc=today,
+        )
+        await self._emit("engine_state", {"state": cfg.engine_state.value, "mode": cfg.execution_mode.value})
+        return {"state": cfg.engine_state.value, "reset_equity": float(eq.active_equity_usdt)}
+
+    async def switch_mode(self, target_mode: ExecutionMode) -> dict[str, Any]:
+        cfg = await self.repo.get_config()
+        if cfg.engine_state == EngineState.RUNNING:
+            await self.repo.update_config(engine_state=EngineState.STOPPED)
+        self._active_mode = target_mode
+        if target_mode == ExecutionMode.LIVE:
+            await self.live_broker.initialize(cfg.whitelist_symbols)
+        else:
+            await self.paper_broker.initialize(cfg.whitelist_symbols)
+        bal = await self.current_broker_sync().get_account_balance()
+        eq = self.risk_engine.compute_equity_state(
+            cfg.initial_principal_usdt, bal.realized_pnl, bal.unrealized_pnl, cfg.capital_mode
+        )
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        cfg = await self.repo.update_config(
+            execution_mode=target_mode,
+            engine_state=EngineState.STOPPED,
+            hwm_equity_usdt=eq.active_equity_usdt,
+            day_start_equity_usdt=eq.active_equity_usdt,
+            day_start_date_utc=today,
+        )
+        await self.record_equity_snapshot()
+        await self._emit("engine_state", {"state": cfg.engine_state.value, "mode": cfg.execution_mode.value})
+        return {"mode": target_mode.value, "state": cfg.engine_state.value}
+
+    async def reset_paper(self, new_principal: Decimal | None = None) -> dict[str, Any]:
+        await self.repo.reset_paper_data()
+        cfg = await self.repo.get_config()
+        p0 = new_principal if new_principal is not None else cfg.initial_principal_usdt
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        await self.repo.update_config(
+            initial_principal_usdt=p0,
+            hwm_equity_usdt=p0,
+            day_start_equity_usdt=p0,
+            day_start_date_utc=today,
+            cooldown_until=None,
+            engine_state=EngineState.STOPPED if cfg.execution_mode == ExecutionMode.PAPER else cfg.engine_state,
+        )
+        if cfg.execution_mode == ExecutionMode.PAPER:
+            await self.record_equity_snapshot()
+        return {"ok": True, "principal_usdt": float(p0)}
+
+    async def manual_wake(self, reason: str = "用户手动触发巡检") -> bool:
+        return self.scheduler.enqueue(TriggerType.MANUAL_WAKE, reason)
+
+    # ── Event Callbacks ──────────────────────────────────────────────────────
+
+    async def _handle_wakeup(self, event: WakeupEvent) -> None:
+        cfg = await self.repo.get_config()
+        if cfg.engine_state in (EngineState.STOPPED, EngineState.HALTED_CIRCUIT_BREAKER):
+            if event.trigger_type != TriggerType.MANUAL_WAKE:
+                return
+        # Fetch fresh depth imbalance on active whitelist symbols before decision
+        if not self.offline:
+            for sym in cfg.whitelist_symbols:
+                await self.deriv_poller.fetch_orderbook_imbalance(sym)
+        await self.trader_agent.run_decision_cycle(event)
+        await self.record_equity_snapshot()
+
+    async def _on_fill_or_close(self, symbol: str, summary: str) -> None:
+        self.scheduler.enqueue(TriggerType.ORDER_FILL_OR_CLOSE, summary, symbol=symbol)
+
+    async def _on_black_swan(self, hazard: MacroHazardState) -> None:
+        cfg = await self.repo.get_config()
+        open_pos = await self.current_broker_sync().get_positions()
+        if open_pos:
+            self.scheduler.enqueue(
+                TriggerType.MACRO_BLACK_SWAN,
+                hazard.summary,
+                dedup_key=hazard.updated_at[:13],
+            )
+
+    async def _summarize_news(self, headlines: list[str]) -> MacroHazardState | None:
+        cfg = await self.repo.get_config()
+        slot = cfg.llm_config.helper
+        if not slot.is_configured:
+            return None
+        res = await self.llm_router.invoke_structured(
+            slot,
+            HELPER_NEWS_SYSTEM_PROMPT,
+            "最新快讯标题:\n" + "\n".join(f"- {h}" for h in headlines),
+            NewsHazardOutput,
+            temperature=0.1,
+        )
+        await self.repo.insert_decision_log(
+            mode=cfg.execution_mode,
+            role=DecisionRole.HELPER_NEWS.value,
+            trigger_type="MACRO_NEWS_POLL",
+            trigger_summary=f"快讯摘要 ({len(headlines)}条)",
+            model_name=res.model_name,
+            market_assessment=res.parsed.hazard_level if res.parsed else None,
+            inner_monologue=res.parsed.summary if res.parsed else res.error,
+            prompt_tokens=res.prompt_tokens,
+            completion_tokens=res.completion_tokens,
+            cached_tokens=res.cached_tokens,
+            cost_usd=res.cost_usd,
+            latency_ms=res.latency_ms,
+            status=res.status,
+        )
+        if res.parsed is None:
+            return None
+        return MacroHazardState(
+            hazard_level=HazardLevel(res.parsed.hazard_level),
+            summary=res.parsed.summary,
+            next_high_impact_event=res.parsed.next_high_impact_event,
+            minutes_to_event=res.parsed.minutes_to_event,
+            confidence=res.parsed.confidence,
+        )
+
+    async def _on_mark_price_tick(
+        self, symbol: str, mark_price: Decimal, best_bid: Decimal, best_ask: Decimal
+    ) -> None:
+        cfg = await self.repo.get_config()
+        # 1. Drive PaperBroker triggers
+        if cfg.execution_mode == ExecutionMode.PAPER:
+            closed_list = await self.paper_broker.on_mark_price_tick(
+                symbol, mark_price, best_bid, best_ask
+            )
+            for pos in closed_list:
+                asyncio.create_task(self.reflection_worker.reflect_closed_position(pos))
+
+        # 2. Check AI Price Watch Alerts
+        await self._check_price_alerts(cfg.execution_mode, symbol, mark_price)
+
+        # 3. Rule 6 drawdown check on running / paused states
+        if cfg.engine_state in (EngineState.RUNNING, EngineState.PAUSED_NO_NEW_ENTRIES):
+            await self.check_and_enforce_drawdown()
+
+    async def _check_price_alerts(
+        self, mode: ExecutionMode, symbol: str, mark_price: Decimal
+    ) -> None:
+        alerts = await self.repo.list_alerts(mode, include_inactive=False)
+        now_iso = utc_now_iso()
+        for a in alerts:
+            if a.symbol != symbol.upper():
+                continue
+            if a.expires_at <= now_iso:
+                a.status = AlertStatus.EXPIRED
+                await self.repo.upsert_alert(a)
+                continue
+            hit = False
+            if a.direction == AlertDirection.ABOVE and mark_price >= a.price_high:
+                hit = True
+            elif a.direction == AlertDirection.BELOW and mark_price <= a.price_low:
+                hit = True
+            elif a.direction == AlertDirection.ENTER_ZONE and a.price_low <= mark_price <= a.price_high:
+                hit = True
+            if hit:
+                a.status = AlertStatus.TRIGGERED
+                a.last_triggered_at = now_iso
+                await self.repo.upsert_alert(a)
+                self.scheduler.enqueue(
+                    TriggerType.PRICE_WATCH_HIT,
+                    f"价格闹钟触发: {a.symbol} @ {mark_price} ({a.intent_note})",
+                    symbol=a.symbol,
+                    dedup_key=a.id,
+                )
+
+    async def _on_candle_close(self, symbol: str, interval: str, candle: Candle) -> None:
+        cfg = await self.repo.get_config()
+        if cfg.engine_state not in (EngineState.RUNNING, EngineState.PAUSED_NO_NEW_ENTRIES):
+            return
+        if interval == "15m":
+            await self._detect_anomaly(symbol, candle)
+        # Adaptive heartbeat: 15m when holding positions/pending orders, 1h when completely flat
+        if interval in ("15m", "1h"):
+            broker = self.current_broker_sync()
+            has_activity = bool(await broker.get_positions()) or any(
+                o.order_purpose == OrderPurpose.ENTRY for o in await broker.get_open_orders()
+            )
+            if has_activity and interval == "15m":
+                self.scheduler.enqueue(TriggerType.ADAPTIVE_HEARTBEAT, "15m 持仓/挂单复核心跳")
+            elif not has_activity and interval == "1h":
+                self.scheduler.enqueue(TriggerType.ADAPTIVE_HEARTBEAT, "1H 空仓巡检心跳")
+
+    async def _detect_anomaly(self, symbol: str, candle: Candle) -> None:
+        candles = self.cache.get_candles(symbol, "15m")
+        if len(candles) < 22:
+            return
+        ranges = [c.high - c.low for c in candles[-15:-1]]
+        avg_range = sum(ranges) / len(ranges) if ranges else 0.0
+        cur_range = candle.high - candle.low
+        avg_vol = sum(c.volume for c in candles[-21:-1]) / 20.0
+        q = self.cache.quotes.get(symbol.upper())
+        oi_chg = abs(q.derivatives.oi_change_15m_pct) if q else 0.0
+
+        reasons: list[str] = []
+        if avg_range > 0 and cur_range > 2.0 * avg_range:
+            reasons.append(f"15m 振幅 {cur_range:.2f} > 2x 均值")
+        if avg_vol > 0 and candle.volume > 3.0 * avg_vol:
+            reasons.append("15m 成交量 > 3x MA20")
+        if oi_chg > 3.0:
+            reasons.append(f"15m OI 变动 {oi_chg:.1f}%")
+        if reasons:
+            self.scheduler.enqueue(
+                TriggerType.VOLATILITY_OI_ANOMALY,
+                f"{symbol} 异动: {', '.join(reasons)}",
+                symbol=symbol,
+            )
+
+    async def check_and_enforce_drawdown(self) -> None:
+        cfg = await self.repo.get_config()
+        broker = self.current_broker_sync()
+        bal = await broker.get_account_balance()
+        eq = self.risk_engine.compute_equity_state(
+            cfg.initial_principal_usdt, bal.realized_pnl, bal.unrealized_pnl, cfg.capital_mode
+        )
+        today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        day_start = cfg.day_start_equity_usdt
+        if cfg.day_start_date_utc != today_utc:
+            day_start = eq.active_equity_usdt
+            await self.repo.update_config(
+                day_start_date_utc=today_utc, day_start_equity_usdt=day_start
+            )
+
+        ev = self.risk_engine.evaluate_drawdown(
+            day_start, cfg.hwm_equity_usdt, eq.active_equity_usdt, cfg.risk_params
+        )
+        if ev.new_hwm_usdt > cfg.hwm_equity_usdt:
+            await self.repo.update_config(hwm_equity_usdt=ev.new_hwm_usdt)
+
+        if ev.status == DrawdownStatus.HALTED_CIRCUIT_BREAKER:
+            logger.critical("MAX DRAWDOWN CIRCUIT BREAKER TRIGGERED: %s", ev.reason)
+            await broker.emergency_close_all("MAX_DD_CIRCUIT_BREAKER")
+            await self.repo.update_config(engine_state=EngineState.HALTED_CIRCUIT_BREAKER)
+            await self._emit("alert", {"level": "CRITICAL", "message": ev.reason})
+        elif ev.status == DrawdownStatus.COOLDOWN_DAILY_LOSS and cfg.engine_state == EngineState.RUNNING:
+            until = (
+                datetime.now(timezone.utc) + timedelta(hours=cfg.risk_params.cooldown_hours)
+            ).isoformat()
+            logger.warning("DAILY LOSS COOLDOWN TRIGGERED: %s", ev.reason)
+            for o in await broker.get_open_orders():
+                if o.order_purpose == OrderPurpose.ENTRY:
+                    await broker.cancel_order(o.symbol, o.id)
+            await self.repo.update_config(
+                engine_state=EngineState.COOLDOWN_DAILY_LOSS, cooldown_until=until
+            )
+            await self._emit("alert", {"level": "WARNING", "message": ev.reason})
+
+    async def record_equity_snapshot(self) -> EquitySnapshot:
+        cfg = await self.repo.get_config()
+        broker = self.current_broker_sync()
+        bal = await broker.get_account_balance()
+        open_positions = await broker.get_positions()
+        open_orders = await broker.get_open_orders()
+        theses = await self.repo.list_theses(cfg.execution_mode, [ThesisStatus.PENDING])
+        tmap = {t.id: t for t in theses}
+        pending_entries = [
+            (o, tmap[o.thesis_id].invalidation_price if o.thesis_id in tmap else None)
+            for o in open_orders
+            if o.order_purpose == OrderPurpose.ENTRY
+        ]
+        open_risk = self.risk_engine.compute_portfolio_open_risk(
+            open_positions, pending_entries, cfg.risk_params
+        )
+        eq = self.risk_engine.compute_equity_state(
+            cfg.initial_principal_usdt, bal.realized_pnl, bal.unrealized_pnl, cfg.capital_mode
+        )
+        hwm = max(cfg.hwm_equity_usdt, eq.active_equity_usdt)
+        dd_pct = (
+            ((hwm - eq.active_equity_usdt) / hwm) * Decimal("100")
+            if hwm > 0 and eq.active_equity_usdt < hwm
+            else Decimal("0")
+        )
+        snap = EquitySnapshot(
+            mode=cfg.execution_mode,
+            timestamp=utc_now_iso(),
+            principal_usdt=eq.principal_usdt,
+            realized_pnl_usdt=eq.realized_pnl_usdt,
+            unrealized_pnl_usdt=eq.unrealized_pnl_usdt,
+            locked_profit_usdt=eq.locked_profit_usdt,
+            equity_total_usdt=eq.equity_total_usdt,
+            sizing_base_usdt=eq.sizing_base_usdt,
+            used_margin_usdt=bal.used_margin,
+            open_risk_usdt=open_risk,
+            hwm_usdt=hwm,
+            drawdown_pct=dd_pct,
+            total_fees_usdt=bal.fees_paid,
+            total_funding_usdt=bal.funding_paid,
+        )
+        await self.repo.insert_equity_snapshot(snap)
+        return snap
+
+    async def _maintenance_loop(self) -> None:
+        import time
+
+        while not self._stop_bg.is_set():
+            try:
+                now_mono = time.monotonic()
+                cfg = await self.repo.get_config()
+
+                # Check cooldown expiry
+                if cfg.engine_state == EngineState.COOLDOWN_DAILY_LOSS and cfg.cooldown_until:
+                    if datetime.now(timezone.utc).isoformat() >= cfg.cooldown_until:
+                        await self.repo.update_config(
+                            engine_state=EngineState.RUNNING, cooldown_until=None
+                        )
+                        await self._emit("engine_state", {"state": "RUNNING", "mode": cfg.execution_mode.value})
+
+                # Settle 8h paper funding fees
+                if cfg.execution_mode == ExecutionMode.PAPER:
+                    await self.paper_broker.settle_funding_if_due()
+
+                # Periodic 60s LIVE reconciliation
+                if (
+                    cfg.execution_mode == ExecutionMode.LIVE
+                    and cfg.engine_state in (EngineState.RUNNING, EngineState.PAUSED_NO_NEW_ENTRIES, EngineState.COOLDOWN_DAILY_LOSS)
+                    and now_mono - self._last_reconcile_at >= 60.0
+                ):
+                    self._last_reconcile_at = now_mono
+                    notes = await self.reconciler.reconcile_live(self.live_broker)
+                    for note in notes:
+                        await self._emit("alert", {"level": "WARNING", "message": note})
+
+                # 5m equity snapshot
+                if now_mono - self._last_snapshot_at >= 300.0:
+                    self._last_snapshot_at = now_mono
+                    await self.record_equity_snapshot()
+
+                # Daily 90-day retention pruning
+                today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                if self._last_prune_date != today:
+                    self._last_prune_date = today
+                    await self.repo.prune_old_records(90)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Maintenance loop error: %s", exc)
+            await asyncio.sleep(10.0)

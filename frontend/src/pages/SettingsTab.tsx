@@ -1,0 +1,368 @@
+import React, { useEffect, useState } from "react";
+import { RefreshCcw, Save } from "lucide-react";
+import { apiFetch } from "../api";
+
+export function SettingsTab({
+  config,
+  onSaved,
+  onToast,
+}: {
+  config: any;
+  onSaved: () => Promise<void>;
+  onToast: (msg: string) => void;
+}) {
+  const [principal, setPrincipal] = useState(String(config.initial_principal_usdt));
+  const [capitalMode, setCapitalMode] = useState(config.capital_mode);
+  const [whitelist, setWhitelist] = useState((config.whitelist_symbols || []).join(", "));
+  const [risk, setRisk] = useState<any>({ ...config.risk_params });
+  const [chief, setChief] = useState<any>({ ...config.llm_config.chief, api_key: "" });
+  const [helper, setHelper] = useState<any>({ ...config.llm_config.helper, api_key: "" });
+  const [bnKey, setBnKey] = useState("");
+  const [bnSecret, setBnSecret] = useState("");
+  const [newPwd, setNewPwd] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [testingRole, setTestingRole] = useState<"chief" | "helper" | null>(null);
+
+  const onProviderChange = (role: "chief" | "helper", newProvider: string) => {
+    const cur = role === "chief" ? chief : helper;
+    const setter = role === "chief" ? setChief : setHelper;
+    if (newProvider === "agy_cli") {
+      const defaultModel = role === "chief" ? "gemini-4-carbon" : "gemini-4-hydrogen";
+      const replaceModel =
+        !cur.model ||
+        (role === "chief" && cur.model === "gpt-4o") ||
+        (role === "helper" && cur.model === "gpt-4o-mini");
+      setter({
+        ...cur,
+        provider: newProvider,
+        model: replaceModel ? defaultModel : cur.model,
+        base_url: "agy",
+        input_cost_per_1m: 0,
+        output_cost_per_1m: 0,
+      });
+    } else if (newProvider === "openai" && cur.base_url === "agy") {
+      setter({ ...cur, provider: newProvider, base_url: "https://api.openai.com/v1" });
+    } else if (newProvider === "anthropic" && cur.base_url === "agy") {
+      setter({ ...cur, provider: newProvider, base_url: "https://api.anthropic.com" });
+    } else if (newProvider === "gemini" && cur.base_url === "agy") {
+      setter({ ...cur, provider: newProvider, base_url: "https://generativelanguage.googleapis.com" });
+    } else {
+      setter({ ...cur, provider: newProvider });
+    }
+  };
+
+  const testLLM = async (role: "chief" | "helper") => {
+    const slot = role === "chief" ? chief : helper;
+    setTestingRole(role);
+    try {
+      const res = await apiFetch("/api/config/test-llm", {
+        method: "POST",
+        body: JSON.stringify({
+          role,
+          provider: slot.provider,
+          model: slot.model,
+          base_url: slot.base_url,
+          ...(slot.api_key ? { api_key: slot.api_key } : {}),
+        }),
+      });
+      if (res.ok) {
+        onToast(`${role === "chief" ? "主操盘手" : "辅助脑"} 连通成功 (${res.model} · ${res.latency_ms}ms)`);
+      } else {
+        onToast(`连通失败: ${res.error || res.status}`);
+      }
+    } catch (err: any) {
+      onToast(`连通测试异常: ${err.message}`);
+    } finally {
+      setTestingRole(null);
+    }
+  };
+
+  useEffect(() => {
+    setPrincipal(String(config.initial_principal_usdt));
+    setCapitalMode(config.capital_mode);
+    setWhitelist((config.whitelist_symbols || []).join(", "));
+    setRisk({ ...config.risk_params });
+    setChief({ ...config.llm_config.chief, api_key: "" });
+    setHelper({ ...config.llm_config.helper, api_key: "" });
+  }, [config]);
+
+  const saveAll = async () => {
+    setSaving(true);
+    try {
+      await apiFetch("/api/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          capital_mode: capitalMode,
+          initial_principal_usdt: Number(principal),
+          whitelist_symbols: whitelist.split(",").map((s: string) => s.trim().toUpperCase()).filter(Boolean),
+          risk_params: risk,
+          chief_llm: {
+            provider: chief.provider,
+            model: chief.model,
+            base_url: chief.base_url,
+            input_cost_per_1m: Number(chief.input_cost_per_1m),
+            output_cost_per_1m: Number(chief.output_cost_per_1m),
+            ...(chief.api_key ? { api_key: chief.api_key } : {}),
+          },
+          helper_llm: {
+            provider: helper.provider,
+            model: helper.model,
+            base_url: helper.base_url,
+            input_cost_per_1m: Number(helper.input_cost_per_1m),
+            output_cost_per_1m: Number(helper.output_cost_per_1m),
+            ...(helper.api_key ? { api_key: helper.api_key } : {}),
+          },
+          ...(bnKey ? { binance_api_key: bnKey } : {}),
+          ...(bnSecret ? { binance_api_secret: bnSecret } : {}),
+          ...(newPwd ? { new_admin_password: newPwd } : {}),
+        }),
+      });
+      setBnKey("");
+      setBnSecret("");
+      setNewPwd("");
+      onToast("配置已加密保存并热生效");
+      await onSaved();
+    } catch (err: any) {
+      onToast(`保存失败: ${err.message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const switchMode = async (mode: "PAPER" | "LIVE") => {
+    try {
+      await apiFetch("/api/config/switch-mode", {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      });
+      onToast(`已切换至 ${mode} 模式（需重新点击启动）`);
+      await onSaved();
+    } catch (err: any) {
+      onToast(`切换失败: ${err.message}`);
+    }
+  };
+
+  const resetPaper = async () => {
+    try {
+      await apiFetch("/api/paper/reset", {
+        method: "POST",
+        body: JSON.stringify({ principal_usdt: Number(principal) }),
+      });
+      onToast("模拟盘账本已重置");
+      await onSaved();
+    } catch (err: any) {
+      onToast(`重置失败: ${err.message}`);
+    }
+  };
+
+  return (
+    <div>
+      <div className="card">
+        <div className="card-title">
+          <span>运行模式与本金配额</span>
+          <div className="btn-group">
+            <button
+              className={`btn ${config.execution_mode === "PAPER" ? "btn-primary" : ""}`}
+              onClick={() => switchMode("PAPER")}
+            >
+              模拟盘 PAPER
+            </button>
+            <button
+              className={`btn ${config.execution_mode === "LIVE" ? "btn-danger-solid" : ""}`}
+              onClick={() => switchMode("LIVE")}
+            >
+              实盘 LIVE
+            </button>
+            <button className="btn" onClick={resetPaper}>
+              <RefreshCcw size={13} /> 重置模拟盘
+            </button>
+          </div>
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label>指派本金配额 (USDT)</label>
+            <input type="number" value={principal} onChange={(e) => setPrincipal(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>收益管理模式</label>
+            <select value={capitalMode} onChange={(e) => setCapitalMode(e.target.value)}>
+              <option value="COMPOUND">自动复利 (COMPOUND)</option>
+              <option value="SIMPLE">单利锁利 (SIMPLE)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>主流币白名单（逗号分隔）</label>
+            <input value={whitelist} onChange={(e) => setWhitelist(e.target.value)} />
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">确定性硬风控参数（AI 不可绕过）</div>
+        <div className="form-grid">
+          {[
+            ["max_leverage", "最高杠杆上限 (x)"],
+            ["single_risk_pct", "单笔最大亏损 (%)"],
+            ["portfolio_risk_pct", "组合总风险敞口 (%)"],
+            ["max_concurrent_positions", "最大并发持仓币种"],
+            ["min_sl_pct", "最小止损距离 (%)"],
+            ["daily_dd_pct", "单日亏损冷却阈值 (%)"],
+            ["cooldown_hours", "单日冷却时长 (h)"],
+            ["max_dd_pct", "总高点熔断阈值 (%)"],
+            ["min_rr_ratio", "最低预期盈亏比"],
+            ["slippage_bps", "模拟盘滑点 (bps)"],
+          ].map(([k, label]) => (
+            <div key={k} className="field">
+              <label>{label}</label>
+              <input
+                type="number"
+                step="any"
+                value={risk[k]}
+                onChange={(e) => setRisk({ ...risk, [k]: Number(e.target.value) })}
+              />
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">
+          <span>大模型路由配置（支持 API Key 与本地 agy 免 Key 模式）</span>
+          {config.agy_cli_detected ? (
+            <span className="badge badge-green">已检测到本机 agy: {config.agy_cli_path}</span>
+          ) : (
+            <span className="badge badge-amber">未在 PATH 中检测到 agy</span>
+          )}
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "6px 0 10px" }}>
+          <h4 style={{ margin: 0, fontSize: 13 }}>主操盘手 (Chief Trader)</h4>
+          <button
+            className="btn"
+            disabled={testingRole !== null}
+            onClick={() => testLLM("chief")}
+          >
+            {testingRole === "chief" ? "测试中..." : "测试连通性"}
+          </button>
+        </div>
+        <div className="form-grid" style={{ marginBottom: 14 }}>
+          <div className="field">
+            <label>Provider</label>
+            <select value={chief.provider} onChange={(e) => onProviderChange("chief", e.target.value)}>
+              <option value="openai">OpenAI / 兼容接口 (DeepSeek / OpenRouter)</option>
+              <option value="anthropic">Anthropic Claude</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="agy_cli">Antigravity CLI (agy 本地免 Key 模式)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Model</label>
+            <input
+              value={chief.model}
+              onChange={(e) => setChief({ ...chief, model: e.target.value })}
+              placeholder={chief.provider === "agy_cli" ? "gemini-4-carbon / gemini-4-neon / default" : ""}
+            />
+          </div>
+          <div className="field">
+            <label>{chief.provider === "agy_cli" ? "agy 命令路径" : "Base URL"}</label>
+            <input
+              value={chief.base_url}
+              onChange={(e) => setChief({ ...chief, base_url: e.target.value })}
+              placeholder={chief.provider === "agy_cli" ? "默认 agy，也可填绝对路径" : ""}
+            />
+          </div>
+          <div className="field">
+            {chief.provider === "agy_cli" ? (
+              <>
+                <label>认证方式</label>
+                <div className="mono" style={{ padding: "8px 10px", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-dim)", fontSize: 12 }}>
+                  免 API Key（复用本机 agy 登录态）
+                </div>
+              </>
+            ) : (
+              <>
+                <label>API Key（已存: {chief.api_key_masked || "未配置"}）</label>
+                <input type="password" value={chief.api_key} onChange={(e) => setChief({ ...chief, api_key: e.target.value })} placeholder="留空表示不修改" />
+              </>
+            )}
+          </div>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "6px 0 10px" }}>
+          <h4 style={{ margin: 0, fontSize: 13 }}>辅助轻量脑 (Helper · 快讯/复盘)</h4>
+          <button
+            className="btn"
+            disabled={testingRole !== null}
+            onClick={() => testLLM("helper")}
+          >
+            {testingRole === "helper" ? "测试中..." : "测试连通性"}
+          </button>
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label>Provider</label>
+            <select value={helper.provider} onChange={(e) => onProviderChange("helper", e.target.value)}>
+              <option value="openai">OpenAI / 兼容接口</option>
+              <option value="anthropic">Anthropic Claude</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="agy_cli">Antigravity CLI (agy 本地免 Key 模式)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Model</label>
+            <input
+              value={helper.model}
+              onChange={(e) => setHelper({ ...helper, model: e.target.value })}
+              placeholder={helper.provider === "agy_cli" ? "gemini-4-hydrogen / default" : ""}
+            />
+          </div>
+          <div className="field">
+            <label>{helper.provider === "agy_cli" ? "agy 命令路径" : "Base URL"}</label>
+            <input
+              value={helper.base_url}
+              onChange={(e) => setHelper({ ...helper, base_url: e.target.value })}
+              placeholder={helper.provider === "agy_cli" ? "默认 agy，也可填绝对路径" : ""}
+            />
+          </div>
+          <div className="field">
+            {helper.provider === "agy_cli" ? (
+              <>
+                <label>认证方式</label>
+                <div className="mono" style={{ padding: "8px 10px", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-dim)", fontSize: 12 }}>
+                  免 API Key（复用本机 agy 登录态）
+                </div>
+              </>
+            ) : (
+              <>
+                <label>API Key（已存: {helper.api_key_masked || "未配置"}）</label>
+                <input type="password" value={helper.api_key} onChange={(e) => setHelper({ ...helper, api_key: e.target.value })} placeholder="留空表示不修改" />
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">币安实盘 API 与后台安全</div>
+        <div className="form-grid">
+          <div className="field">
+            <label>Binance API Key（已存: {config.binance_api_key_masked || "未配置"}）</label>
+            <input type="password" value={bnKey} onChange={(e) => setBnKey(e.target.value)} placeholder="仅开启合约交易，禁止提现" />
+          </div>
+          <div className="field">
+            <label>Binance API Secret</label>
+            <input type="password" value={bnSecret} onChange={(e) => setBnSecret(e.target.value)} placeholder="留空表示不修改" />
+          </div>
+          <div className="field">
+            <label>修改管理员登录密码（可选）</label>
+            <input type="password" value={newPwd} onChange={(e) => setNewPwd(e.target.value)} placeholder="至少 6 位" />
+          </div>
+        </div>
+      </div>
+
+      <button className="btn btn-primary" disabled={saving} onClick={saveAll}>
+        <Save size={15} /> {saving ? "保存中..." : "保存全部配置"}
+      </button>
+    </div>
+  );
+}

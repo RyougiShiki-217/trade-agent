@@ -1,0 +1,59 @@
+# trade-agent · 加密货币 AI 自主合约交易系统
+
+个人私有部署、面向 **Binance U 本位永续合约（USDT-M）** 的 AI 自主交易引擎，采用“**单一主操盘手 + 异步辅助 + 确定性硬风控网关 + 真实盘面模拟/实盘双模式**”架构，专为 `2 vCPU / 4GB RAM` Linux 云服务器深度优化（单进程常驻内存 `< 300 MB`）。
+
+- 完整架构与风控公式：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+
+## 核心特性
+- **双模式执行 (`PAPER` / `LIVE`)**：模拟盘直接订阅币安主网真实盘口与标记价格本地撮合（含滑点、手续费、限价挂单、分批止盈、止损与 8h 资金费率结算）。
+- **独立本金配额 + 复利/单利切换**：严格限定在用户指派的 `initial_principal_usdt` 内运作；单利模式自动锁定正收益不放大敞口。
+- **确定性硬风控防火墙 (Rule 0 ~ Rule 6)**：开仓必挂 `MARK_PRICE` 真实止损（挂载失败自动市价回滚）、以损定量、强平安全垫、杠杆封顶、严禁浮亏加仓与移远止损、推保本损释放组合风险预算、单日亏损冷却与总回撤熔断停机。
+- **三层记忆与五级事件唤醒**：活跃交易剧本（`ActiveTradeThesis`）、价格埋伏闹钟（`PriceWatchAlert`）、平仓复盘日记（`TradeReflection` 含 MAE/MFE 与 R 倍数）；自适应心跳（持仓 `15m` / 空仓 `1H`）与 `Single-Flight` 并发锁。
+- **轻量 Web 管理后台**：密码登录（Argon2 + HttpOnly JWT Cookie）、Fernet 静态加密 API 密钥、实时日志流、2 步确认紧急全平 Kill Switch。
+
+## 快速启动（Docker 推荐）
+
+```bash
+cp .env.example .env
+# 编辑 .env 设置强密码 ADMIN_INITIAL_PASSWORD
+docker compose up -d --build
+```
+
+默认仅监听 `127.0.0.1:8000`，生产环境建议前置 **Caddy / Nginx** 配置 HTTPS 反向代理。
+
+## 本地直接运行
+
+```bash
+# 1. 构建轻量前端静态包
+cd frontend && bun install && bun run build && cd ..
+
+# 2. 启动单 worker FastAPI 服务（必须保持 --workers 1）
+cd backend
+TRADE_AGENT_DATA_DIR=../data ADMIN_INITIAL_PASSWORD=your_strong_pass \
+  uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+```
+
+## 免 API Key 模式：使用本地 Antigravity CLI (`agy`)
+
+如果你本机已经安装并登录了 `agy`，无需购买或填写任何 API Key：
+
+1. 在宿主机终端运行一次 `agy`，完成账号登录（`Continue with Google`）。
+2. 推荐直接按上方「本地直接运行」方式在宿主机启动 `trade-agent`。
+3. 打开 Web 后台 **「系统配置 → 大模型路由配置」**，将 Provider 切换为 **`Antigravity CLI (agy 本地免 Key 模式)`**：
+   - 主操盘手推荐模型：`gemini-4-carbon` 或 `gemini-4-neon`（也可填 `default` 沿用 CLI 默认）
+   - 辅助轻量脑推荐模型：`gemini-4-hydrogen`
+   - 可直接点击 **「测试连通性」** 验证 `agy` 无头 JSON 输出是否正常。
+   - 若在 Docker 内使用 `agy_cli`，请取消 `docker-compose.yml` 中 `~/.gemini` 与 `agy` 二进制挂载行的注释。
+
+## 运行自动化测试
+
+```bash
+pytest backend/tests -v
+```
+
+## 2核4G 云服务器部署与实盘安全清单
+1. **地区与连通性**：确认服务器 IP 可正常访问 `https://fapi.binance.com/fapi/v1/ping`（返回 `{}`）。
+2. **时间同步**：启用 `chrony` 或 `systemd-timesyncd`，保持与 UTC 误差 `< 500ms`，防止币安 `-1021` 错误。
+3. **API Key 最小权限**：币安后台创建 Key 时 **仅开启“读取 + 合约交易”，严禁开启“提现”权限**，并绑定服务器固定 IP 白名单。
+4. **先模拟后实盘**：建议先在 `PAPER` 真实盘面模拟模式下稳定运行 `7~14` 天验证决策风格与 Token 账单，再用小额资金切入 `LIVE`。
+5. **SQLite 热备**：使用 `sqlite3 data/trade_agent.db ".backup '/backup/trade_agent.db'"` 每日定时备份（勿在运行中直接 `cp` 主库而忽略 `-wal`）。

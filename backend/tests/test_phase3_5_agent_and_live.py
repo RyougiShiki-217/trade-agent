@@ -1,0 +1,417 @@
+"""Phase 3 & 5 tests: WakeupScheduler, TraderAgent closed loop, BinanceLiveBroker rollback & place-before-cancel, StateReconciler."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from app.cognitive.llm_router import LLMCallResult, LLMRouter
+from app.cognitive.reflection_worker import ReflectionWorker
+from app.cognitive.trader_agent import TraderAgent
+from app.config import SecretBox
+from app.db.database import Database
+from app.db.repositories import Repository
+from app.domain.enums import (
+    EngineState,
+    ExecutionMode,
+    OrderPurpose,
+    OrderStatus,
+    PositionStatus,
+    Side,
+    ThesisStatus,
+    TriggerType,
+)
+from app.domain.models import (
+    D,
+    MacroHazardState,
+    OpenBracketRequest,
+    Position,
+    TPStage,
+    TradeThesis,
+    utc_now_iso,
+)
+from app.domain.schemas import TraderDecisionOutput
+from app.execution.binance_live_broker import BinanceLiveBroker
+from app.execution.broker import BracketRollbackError
+from app.execution.paper_broker import PaperBroker
+from app.execution.reconciler import StateReconciler
+from app.perception.binance_ws import MarketDataCache
+from app.perception.context_builder import ContextBuilder
+from app.risk.risk_engine import RiskEngine
+from app.scheduler.wakeup_scheduler import WakeupEvent, WakeupScheduler
+
+
+@pytest.mark.asyncio
+async def test_wakeup_scheduler_priority_and_single_flight() -> None:
+    seen: list[str] = []
+    concurrency = 0
+    max_concurrency = 0
+
+    async def handler(ev: WakeupEvent) -> None:
+        nonlocal concurrency, max_concurrency
+        concurrency += 1
+        max_concurrency = max(max_concurrency, concurrency)
+        await asyncio.sleep(0.02)
+        seen.append(f"{ev.trigger_type.value}:{ev.symbol}")
+        concurrency -= 1
+
+    sched = WakeupScheduler(handler)
+    assert sched.enqueue(TriggerType.ADAPTIVE_HEARTBEAT, "1h", now_monotonic=100.0)
+    assert sched.enqueue(TriggerType.PRICE_WATCH_HIT, "alert", symbol="ETHUSDT", dedup_key="a1", now_monotonic=101.0)
+    assert sched.enqueue(TriggerType.ORDER_FILL_OR_CLOSE, "fill", symbol="BTCUSDT", now_monotonic=102.0)
+    # Duplicate alert within 3m cooldown blocked
+    assert not sched.enqueue(TriggerType.PRICE_WATCH_HIT, "alert2", symbol="ETHUSDT", dedup_key="a1", now_monotonic=120.0)
+    # Anomaly global cooldown
+    assert sched.enqueue(TriggerType.VOLATILITY_OI_ANOMALY, "anom1", symbol="SOLUSDT", now_monotonic=200.0)
+    assert not sched.enqueue(TriggerType.VOLATILITY_OI_ANOMALY, "anom2", symbol="BTCUSDT", now_monotonic=250.0)
+
+    # First processed is highest priority P0 ORDER_FILL_OR_CLOSE; stale heartbeat drained
+    await sched.process_next_now()
+    assert seen[0] == "ORDER_FILL_OR_CLOSE:BTCUSDT"
+    await asyncio.gather(sched.process_next_now(), sched.process_next_now())
+    assert max_concurrency == 1
+
+
+@pytest.mark.asyncio
+async def test_trader_agent_closed_loop_with_mock_llm(tmp_path: Path) -> None:
+    db = Database(tmp_path / "agent.db")
+    await db.connect()
+    try:
+        repo = Repository(db)
+        box = SecretBox(data_dir=tmp_path)
+        await repo.update_config(engine_state=EngineState.RUNNING)
+
+        cache = MarketDataCache(["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+        cache.update_mark_price("BTCUSDT", D("96000"), D("0.0001"), 0)
+        cache.update_book_ticker("BTCUSDT", D("95995"), D("96005"), D("10"), D("10"))
+        cache.update_mark_price("ETHUSDT", D("3200"), D("0.0001"), 0)
+        cache.update_book_ticker("ETHUSDT", D("3199"), D("3201"), D("20"), D("20"))
+        cache.update_mark_price("SOLUSDT", D("210"), D("0.0001"), 0)
+        cache.update_book_ticker("SOLUSDT", D("209.9"), D("210.1"), D("50"), D("50"))
+
+        class MockLLMRouter(LLMRouter):
+            def __init__(self) -> None:
+                super().__init__(box)
+                self.calls = 0
+
+            async def invoke_structured(self, slot, system_prompt, user_prompt, schema, temperature=0.2):
+                self.calls += 1
+                if self.calls == 1:
+                    decision = TraderDecisionOutput.model_validate(
+                        {
+                            "market_assessment": "BTC strong trend",
+                            "inner_monologue": "Open BTC long with SL at 94500, alert SOL",
+                            "actions": [
+                                {
+                                    "action": "OPEN_MARKET",
+                                    "symbol": "BTCUSDT",
+                                    "side": "LONG",
+                                    "leverage": 5,
+                                    "risk_pct": 1.5,
+                                    "stop_loss": 94500,
+                                    "take_profits": [{"price": 99000, "close_pct": 100}],
+                                    "thesis": {
+                                        "market_regime": "TRENDING_UP",
+                                        "htf_bias": "BULLISH",
+                                        "entry_logic": "Structure breakout",
+                                        "invalidation_price": 94500,
+                                        "expected_horizon": "4h-24h",
+                                        "confidence": 0.78,
+                                    },
+                                },
+                                {
+                                    "action": "UPSERT_PRICE_ALERT",
+                                    "symbol": "SOLUSDT",
+                                    "direction": "ENTER_ZONE",
+                                    "price_low": 200,
+                                    "price_high": 203,
+                                    "intent_note": "Watch SOL pullback",
+                                    "expire_minutes": 720,
+                                },
+                            ],
+                        }
+                    )
+                else:
+                    # Try widening SL (must be REJECTED by RiskEngine) and then close cleanly
+                    decision = TraderDecisionOutput.model_validate(
+                        {
+                            "market_assessment": "Testing risk firewall + close",
+                            "inner_monologue": "Attempt widen then exit",
+                            "actions": [
+                                {"action": "MODIFY_TPSL", "symbol": "BTCUSDT", "new_stop_loss": 93000, "reason": "bad widen"},
+                                {"action": "CLOSE_POSITION", "symbol": "BTCUSDT", "reason": "take exit"},
+                            ],
+                        }
+                    )
+                return LLMCallResult(
+                    parsed=decision,
+                    raw_text=decision.model_dump_json(),
+                    model_name="mock-chief",
+                    prompt_tokens=1000,
+                    completion_tokens=200,
+                    cached_tokens=0,
+                    cost_usd=0.0045,
+                    latency_ms=120,
+                    status="SUCCESS",
+                )
+
+        broker = PaperBroker(repo, cache)
+        await broker.initialize(["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+        router = MockLLMRouter()
+        reflection = ReflectionWorker(repo, router)
+        agent = TraderAgent(
+            repo=repo,
+            cache=cache,
+            context_builder=ContextBuilder(cache),
+            llm_router=router,
+            risk_engine=RiskEngine(),
+            reflection_worker=reflection,
+            get_broker=lambda: broker,
+            get_macro_state=lambda: MacroHazardState(),
+        )
+
+        # Turn 1: Open position + set alert
+        r1 = await agent.run_decision_cycle(WakeupEvent(0, 1, TriggerType.MANUAL_WAKE, "test1"))
+        assert r1["status"] == "SUCCESS"
+        assert len(await broker.get_positions()) == 1
+        assert len(await repo.list_alerts(ExecutionMode.PAPER)) == 1
+
+        # Turn 2: Widening SL rejected, close succeeds and generates reflection
+        r2 = await agent.run_decision_cycle(WakeupEvent(0, 2, TriggerType.MANUAL_WAKE, "test2"))
+        assert r2["risk_audit"][0]["verdict"] == "REJECTED"
+        assert await broker.get_positions() == []
+        refs = await repo.list_reflections(ExecutionMode.PAPER)
+        assert len(refs) == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_binance_live_broker_rollback_and_place_before_cancel(tmp_path: Path) -> None:
+    db = Database(tmp_path / "live.db")
+    await db.connect()
+    try:
+        repo = Repository(db)
+        box = SecretBox(data_dir=tmp_path)
+        await repo.update_config(
+            execution_mode=ExecutionMode.LIVE,
+            binance_api_key_enc=box.encrypt("test_key"),
+            binance_api_secret_enc=box.encrypt("test_secret"),
+        )
+
+        calls: list[tuple[str, str, dict[str, Any]]] = []
+        fail_sl = {"active": True}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            params = dict(request.url.params)
+            calls.append((request.method, path, params))
+
+            if path == "/fapi/v1/time":
+                return httpx.Response(200, json={"serverTime": 1700000000000})
+            if path == "/fapi/v1/exchangeInfo":
+                return httpx.Response(
+                    200,
+                    json={
+                        "symbols": [
+                            {
+                                "symbol": "BTCUSDT",
+                                "maintMarginPercent": "0.4",
+                                "filters": [
+                                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+                                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                                    {"filterType": "MIN_NOTIONAL", "notional": "100"},
+                                ],
+                            }
+                        ]
+                    },
+                )
+            if path == "/fapi/v1/positionSide/dual":
+                return httpx.Response(400, json={"code": -4059, "msg": "No need to change position side."})
+            if path == "/fapi/v1/marginType":
+                return httpx.Response(400, json={"code": -4046, "msg": "No need to change margin type."})
+            if path == "/fapi/v1/leverage":
+                return httpx.Response(200, json={"leverage": int(params["leverage"])})
+            if path == "/fapi/v2/positionRisk":
+                return httpx.Response(200, json=[])
+            if path == "/fapi/v1/order" and request.method == "POST":
+                otype = params.get("type")
+                if otype == "STOP_MARKET" and fail_sl["active"]:
+                    return httpx.Response(400, json={"code": -2021, "msg": "Order would immediately trigger."})
+                return httpx.Response(
+                    200,
+                    json={
+                        "orderId": len(calls) + 1000,
+                        "clientOrderId": params.get("newClientOrderId", ""),
+                        "executedQty": params.get("quantity", "0.01"),
+                        "avgPrice": "96000.0",
+                    },
+                )
+            if path == "/fapi/v1/order" and request.method == "DELETE":
+                return httpx.Response(200, json={"status": "CANCELED"})
+            return httpx.Response(200, json=[])
+
+        broker = BinanceLiveBroker(repo, box, http_transport=httpx.MockTransport(handler))
+        await broker.initialize(["BTCUSDT"])  # -4059 and -4046 treated as OK
+
+        now = utc_now_iso()
+        await repo.upsert_thesis(
+            TradeThesis(
+                id="th-live",
+                mode=ExecutionMode.LIVE,
+                symbol="BTCUSDT",
+                side=Side.LONG,
+                status=ThesisStatus.PENDING,
+                market_regime="TRENDING_UP",
+                htf_bias="BULLISH",
+                entry_logic="Test",
+                invalidation_price=D("94000"),
+                tp_stages=[TPStage(D("99000"), D("100"))],
+                expected_horizon="4h",
+                confidence=0.8,
+                latest_management_note=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+        # Case 1: SL fails 3x -> must execute emergency reduceOnly MARKET rollback
+        with pytest.raises(BracketRollbackError):
+            await broker.open_bracket_order(
+                OpenBracketRequest(
+                    symbol="BTCUSDT",
+                    side=Side.LONG,
+                    qty=D("0.01"),
+                    leverage=5,
+                    stop_loss=D("94000"),
+                    take_profits=[TPStage(D("99000"), D("100"))],
+                    thesis_id="th-live",
+                    entry_price_hint=D("96000"),
+                    initial_risk_usdt=D("20"),
+                    liquidation_price_hint=D("77000"),
+                )
+            )
+        rollback_calls = [
+            c for c in calls if c[1] == "/fapi/v1/order" and c[0] == "POST" and c[2].get("newClientOrderId", "").startswith("ta_rb_")
+        ]
+        assert len(rollback_calls) == 1
+        assert rollback_calls[0][2]["reduceOnly"] == "true"
+
+        # Case 2: SL succeeds, then update_tpsl places NEW SL before cancelling OLD SL
+        fail_sl["active"] = False
+        calls.clear()
+        res = await broker.open_bracket_order(
+            OpenBracketRequest(
+                symbol="BTCUSDT",
+                side=Side.LONG,
+                qty=D("0.01"),
+                leverage=5,
+                stop_loss=D("94000"),
+                take_profits=[TPStage(D("99000"), D("100"))],
+                thesis_id="th-live",
+                entry_price_hint=D("96000"),
+                initial_risk_usdt=D("20"),
+                liquidation_price_hint=D("77000"),
+            )
+        )
+        assert res.stop_order.client_order_id.startswith("ta_sl_")
+        calls.clear()
+        await broker.update_tpsl("BTCUSDT", D("95500"), None)
+        order_ops = [(m, p) for m, p, _ in calls if p == "/fapi/v1/order"]
+        assert order_ops[0][0] == "POST"  # New SL placed FIRST
+        assert order_ops[1][0] == "DELETE"  # Old SL cancelled AFTER
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_state_reconciler_external_close_and_missing_sl(tmp_path: Path) -> None:
+    db = Database(tmp_path / "rec.db")
+    await db.connect()
+    try:
+        repo = Repository(db)
+        box = SecretBox(data_dir=tmp_path)
+        cache = MarketDataCache(["BTCUSDT", "ETHUSDT"])
+        cache.update_mark_price("BTCUSDT", D("97000"), D("0.0001"), 0)
+        cache.update_mark_price("ETHUSDT", D("3200"), D("0.0001"), 0)
+        now = utc_now_iso()
+
+        # Seed BTC (externally closed) and ETH (open on exchange but missing SL!)
+        for sym, entry, sl in [("BTCUSDT", "96000", "94000"), ("ETHUSDT", "3100", "3000")]:
+            await repo.upsert_thesis(
+                TradeThesis(
+                    id=f"th-{sym}",
+                    mode=ExecutionMode.LIVE,
+                    symbol=sym,
+                    side=Side.LONG,
+                    status=ThesisStatus.ACTIVE,
+                    market_regime="TRENDING_UP",
+                    htf_bias="BULLISH",
+                    entry_logic="Test",
+                    invalidation_price=D(sl),
+                    tp_stages=[],
+                    expected_horizon="4h",
+                    confidence=0.7,
+                    latest_management_note=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await repo.upsert_position(
+                Position(
+                    id=f"pos-{sym}",
+                    thesis_id=f"th-{sym}",
+                    mode=ExecutionMode.LIVE,
+                    symbol=sym,
+                    side=Side.LONG,
+                    status=PositionStatus.OPEN,
+                    leverage=5,
+                    margin_mode="ISOLATED",
+                    qty_open=D("0.01"),
+                    qty_remaining=D("0.01"),
+                    avg_entry_price=D(entry),
+                    avg_exit_price=None,
+                    initial_stop_loss=D(sl),
+                    current_stop_loss=D(sl),
+                    liquidation_price=D("1000"),
+                    margin_used_usdt=D("100"),
+                    initial_risk_usdt=D("20"),
+                    opened_at=now,
+                )
+            )
+
+        restored_sls: list[tuple[str, Decimal | None]] = []
+
+        class FakeLiveBroker:
+            async def get_exchange_positions_raw(self):
+                return [{"symbol": "ETHUSDT", "positionAmt": "0.01", "unRealizedProfit": "1.0", "markPrice": "3200"}]
+
+            async def get_exchange_open_orders_raw(self):
+                return []  # Missing ETH SL!
+
+            async def cancel_order(self, sym, oid):
+                pass
+
+            async def update_tpsl(self, sym, new_sl, new_tps):
+                restored_sls.append((sym, new_sl))
+
+            async def close_position(self, sym, pct, reason):
+                raise AssertionError("Should restore SL, not close")
+
+        router = LLMRouter(box)
+        reconciler = StateReconciler(repo, cache, ReflectionWorker(repo, router))
+        notes = await reconciler.reconcile_live(FakeLiveBroker())  # type: ignore[arg-type]
+
+        assert any("BTCUSDT" in n and "外部" in n for n in notes)
+        assert any("ETHUSDT" in n and "补挂" in n for n in notes)
+        btc = await repo.get_position("pos-BTCUSDT")
+        assert btc is not None and btc.status == PositionStatus.CLOSED_EXTERNAL
+        assert restored_sls == [("ETHUSDT", D("3000"))]
+    finally:
+        await db.close()

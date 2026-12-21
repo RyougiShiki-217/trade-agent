@@ -1,0 +1,661 @@
+"""Complete FastAPI REST + WebSocket route definitions matching ARCHITECTURE.md Section 9.2."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
+from pydantic import BaseModel, Field
+
+from app.api.auth import (
+    COOKIE_NAME,
+    LoginRateLimiter,
+    authenticate_admin,
+    create_access_token,
+    decode_access_token,
+    extract_token_from_ws,
+    require_auth,
+)
+from app.cognitive.llm_router import resolve_agy_binary
+from app.config import SecretBox, hash_password
+from app.domain.enums import CapitalMode, ExecutionMode, OrderPurpose, ThesisStatus
+from app.domain.models import D, LLMConfig, LLMProviderSlot, RiskParams
+from app.orchestrator import TradingOrchestrator
+
+router = APIRouter()
+_rate_limiter = LoginRateLimiter()
+
+
+def _orch(request: Request) -> TradingOrchestrator:
+    return request.app.state.orchestrator
+
+
+def _box(request: Request) -> SecretBox:
+    return request.app.state.secret_box
+
+
+# ── Auth ─────────────────────────────────────────────────────────────────────
+
+class LoginBody(BaseModel):
+    password: str = Field(min_length=1)
+
+
+@router.post("/api/auth/login")
+async def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
+    ip = request.client.host if request.client else "unknown"
+    _rate_limiter.check_allowed(ip)
+    ok = await authenticate_admin(_orch(request).repo, body.password)
+    if not ok:
+        _rate_limiter.record_failure(ip)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="密码错误")
+    _rate_limiter.record_success(ip)
+    token = create_access_token(request.app.state.jwt_secret)
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="strict",
+        max_age=86400,
+    )
+    return {"ok": True, "token": token}
+
+
+@router.post("/api/auth/logout")
+async def logout(response: Response) -> dict[str, Any]:
+    response.delete_cookie(COOKIE_NAME)
+    return {"ok": True}
+
+
+@router.get("/api/auth/me")
+async def auth_me(user: str = Depends(require_auth)) -> dict[str, Any]:
+    return {"authenticated": True, "user": user}
+
+
+# ── Dashboard & Telemetry ────────────────────────────────────────────────────
+
+@router.get("/api/dashboard/summary")
+async def dashboard_summary(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    orch = _orch(request)
+    cfg = await orch.repo.get_config()
+    broker = orch.current_broker_sync()
+    bal = await broker.get_account_balance()
+    open_positions = await broker.get_positions()
+    open_orders = await broker.get_open_orders()
+    theses = await orch.repo.list_theses(cfg.execution_mode, [ThesisStatus.PENDING])
+    tmap = {t.id: t for t in theses}
+    pending_entries = [
+        (o, tmap[o.thesis_id].invalidation_price if o.thesis_id in tmap else None)
+        for o in open_orders
+        if o.order_purpose == OrderPurpose.ENTRY
+    ]
+    open_risk = orch.risk_engine.compute_portfolio_open_risk(
+        open_positions, pending_entries, cfg.risk_params
+    )
+    eq = orch.risk_engine.compute_equity_state(
+        cfg.initial_principal_usdt, bal.realized_pnl, bal.unrealized_pnl, cfg.capital_mode
+    )
+    hwm = max(cfg.hwm_equity_usdt, eq.active_equity_usdt)
+    total_dd = (
+        float((hwm - eq.active_equity_usdt) / hwm * Decimal("100"))
+        if hwm > 0 and eq.active_equity_usdt < hwm
+        else 0.0
+    )
+    daily_dd = (
+        float((cfg.day_start_equity_usdt - eq.active_equity_usdt) / cfg.day_start_equity_usdt * Decimal("100"))
+        if cfg.day_start_equity_usdt > 0 and eq.active_equity_usdt < cfg.day_start_equity_usdt
+        else 0.0
+    )
+    token_cost = await orch.repo.get_token_cost_summary(cfg.execution_mode)
+    total_ret_pct = (
+        float((eq.equity_total_usdt - eq.principal_usdt) / eq.principal_usdt * Decimal("100"))
+        if eq.principal_usdt > 0
+        else 0.0
+    )
+    return {
+        "engine_state": cfg.engine_state.value,
+        "execution_mode": cfg.execution_mode.value,
+        "capital_mode": cfg.capital_mode.value,
+        "ws_connected": orch.ws_hub.connected,
+        "offline_mode": orch.offline,
+        "is_thinking": orch.scheduler.is_thinking,
+        "cooldown_until": cfg.cooldown_until,
+        "principal_usdt": round(float(eq.principal_usdt), 2),
+        "equity_total_usdt": round(float(eq.equity_total_usdt), 2),
+        "active_equity_usdt": round(float(eq.active_equity_usdt), 2),
+        "locked_profit_usdt": round(float(eq.locked_profit_usdt), 2),
+        "sizing_base_usdt": round(float(eq.sizing_base_usdt), 2),
+        "realized_pnl_usdt": round(float(eq.realized_pnl_usdt), 2),
+        "unrealized_pnl_usdt": round(float(eq.unrealized_pnl_usdt), 2),
+        "total_return_pct": round(total_ret_pct, 2),
+        "used_margin_usdt": round(float(bal.used_margin), 2),
+        "available_balance_usdt": round(float(bal.available_balance), 2),
+        "open_risk_usdt": round(float(open_risk), 2),
+        "max_portfolio_risk_usdt": round(
+            float(eq.sizing_base_usdt) * cfg.risk_params.portfolio_risk_pct / 100.0, 2
+        ),
+        "hwm_usdt": round(float(hwm), 2),
+        "daily_drawdown_pct": round(daily_dd, 2),
+        "total_drawdown_pct": round(total_dd, 2),
+        "total_fees_usdt": round(float(bal.fees_paid), 2),
+        "total_funding_usdt": round(float(bal.funding_paid), 2),
+        "open_position_count": len(open_positions),
+        "pending_order_count": len(pending_entries),
+        "token_cost": token_cost,
+        "macro_hazard": orch.news_worker.state.to_dict(),
+        "mark_prices": {k: float(v) for k, v in orch.cache.get_mark_prices().items()},
+    }
+
+
+@router.get("/api/equity/history")
+async def equity_history(
+    request: Request,
+    range: str = Query(default="7d"),
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    orch = _orch(request)
+    cfg = await orch.repo.get_config()
+    days_map = {"24h": 1, "7d": 7, "30d": 30, "90d": 90, "all": 3650}
+    days = days_map.get(range, 7)
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    snaps = await orch.repo.get_equity_history(cfg.execution_mode, since_iso=since)
+    return {
+        "mode": cfg.execution_mode.value,
+        "points": [
+            {
+                "timestamp": s.timestamp,
+                "principal": round(float(s.principal_usdt), 2),
+                "equity": round(float(s.equity_total_usdt), 2),
+                "locked_profit": round(float(s.locked_profit_usdt), 2),
+                "hwm": round(float(s.hwm_usdt), 2),
+                "drawdown_pct": round(float(s.drawdown_pct), 2),
+                "open_risk": round(float(s.open_risk_usdt), 2),
+            }
+            for s in snaps
+        ],
+    }
+
+
+@router.get("/api/positions/active")
+async def positions_active(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    orch = _orch(request)
+    cfg = await orch.repo.get_config()
+    positions = await orch.repo.list_open_positions(cfg.execution_mode)
+    theses = await orch.repo.list_theses(cfg.execution_mode, [ThesisStatus.ACTIVE, ThesisStatus.PENDING])
+    tmap = {t.id: t for t in theses}
+    marks = orch.cache.get_mark_prices()
+
+    items: list[dict[str, Any]] = []
+    for p in positions:
+        orders = await orch.repo.list_orders_for_position(p.id)
+        th = tmap.get(p.thesis_id)
+        open_risk = orch.risk_engine.compute_open_risk_for_position(p, D(cfg.risk_params.taker_fee))
+        items.append(
+            {
+                "id": p.id,
+                "symbol": p.symbol,
+                "side": p.side.value,
+                "leverage": p.leverage,
+                "margin_mode": p.margin_mode,
+                "qty_open": float(p.qty_open),
+                "qty_remaining": float(p.qty_remaining),
+                "avg_entry_price": float(p.avg_entry_price),
+                "mark_price": float(marks.get(p.symbol, p.avg_entry_price)),
+                "initial_stop_loss": float(p.initial_stop_loss),
+                "current_stop_loss": float(p.current_stop_loss),
+                "liquidation_price": float(p.liquidation_price),
+                "margin_used_usdt": round(float(p.margin_used_usdt), 2),
+                "initial_risk_usdt": round(float(p.initial_risk_usdt), 2),
+                "open_risk_usdt": round(float(open_risk), 2),
+                "realized_pnl_usdt": round(float(p.realized_pnl_usdt), 2),
+                "unrealized_pnl_usdt": round(float(p.unrealized_pnl_usdt), 2),
+                "fees_paid_usdt": round(float(p.fees_paid_usdt), 2),
+                "funding_paid_usdt": round(float(p.funding_paid_usdt), 2),
+                "opened_at": p.opened_at,
+                "thesis": (
+                    {
+                        "id": th.id,
+                        "market_regime": th.market_regime,
+                        "htf_bias": th.htf_bias,
+                        "entry_logic": th.entry_logic,
+                        "invalidation_price": float(th.invalidation_price),
+                        "expected_horizon": th.expected_horizon,
+                        "confidence": th.confidence,
+                        "latest_management_note": th.latest_management_note,
+                        "tp_stages": [s.to_dict() for s in th.tp_stages],
+                    }
+                    if th
+                    else None
+                ),
+                "protection_orders": [
+                    {
+                        "id": o.id,
+                        "purpose": o.order_purpose.value,
+                        "type": o.order_type.value,
+                        "side": o.side.value,
+                        "stop_price": float(o.stop_price) if o.stop_price else None,
+                        "qty": float(o.qty),
+                        "status": o.status.value,
+                    }
+                    for o in orders
+                    if o.status.value in ("NEW", "PARTIALLY_FILLED")
+                ],
+            }
+        )
+    return {"items": items}
+
+
+@router.get("/api/positions/history")
+async def positions_history(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    orch = _orch(request)
+    cfg = await orch.repo.get_config()
+    positions, total = await orch.repo.list_closed_positions(cfg.execution_mode, page, page_size)
+    wins = sum(1 for p in positions if p.realized_pnl_usdt > 0)
+    gross_win = sum((float(p.realized_pnl_usdt) for p in positions if p.realized_pnl_usdt > 0), 0.0)
+    gross_loss = abs(
+        sum((float(p.realized_pnl_usdt) for p in positions if p.realized_pnl_usdt < 0), 0.0)
+    )
+    r_vals = [float(p.r_multiple) for p in positions if p.r_multiple is not None]
+    return {
+        "total": total,
+        "page": page,
+        "stats": {
+            "win_rate_pct": round((wins / len(positions) * 100.0) if positions else 0.0, 1),
+            "profit_factor": round((gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0), 2),
+            "avg_r_multiple": round((sum(r_vals) / len(r_vals)) if r_vals else 0.0, 2),
+        },
+        "items": [
+            {
+                "id": p.id,
+                "symbol": p.symbol,
+                "side": p.side.value,
+                "status": p.status.value,
+                "leverage": p.leverage,
+                "qty_open": float(p.qty_open),
+                "avg_entry_price": float(p.avg_entry_price),
+                "avg_exit_price": float(p.avg_exit_price) if p.avg_exit_price else None,
+                "realized_pnl_usdt": round(float(p.realized_pnl_usdt), 2),
+                "fees_paid_usdt": round(float(p.fees_paid_usdt), 2),
+                "funding_paid_usdt": round(float(p.funding_paid_usdt), 2),
+                "r_multiple": round(float(p.r_multiple), 2) if p.r_multiple is not None else None,
+                "close_reason": p.close_reason,
+                "opened_at": p.opened_at,
+                "closed_at": p.closed_at,
+            }
+            for p in positions
+        ],
+    }
+
+
+@router.get("/api/orders/pending")
+async def orders_pending(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    orch = _orch(request)
+    cfg = await orch.repo.get_config()
+    orders = await orch.repo.list_open_orders(cfg.execution_mode)
+    return {
+        "items": [
+            {
+                "id": o.id,
+                "client_order_id": o.client_order_id,
+                "symbol": o.symbol,
+                "purpose": o.order_purpose.value,
+                "type": o.order_type.value,
+                "side": o.side.value,
+                "reduce_only": o.reduce_only,
+                "requested_price": float(o.requested_price) if o.requested_price else None,
+                "stop_price": float(o.stop_price) if o.stop_price else None,
+                "qty": float(o.qty),
+                "status": o.status.value,
+                "expire_at": o.expire_at,
+                "created_at": o.created_at,
+            }
+            for o in orders
+        ]
+    }
+
+
+@router.get("/api/alerts")
+async def get_alerts(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    orch = _orch(request)
+    cfg = await orch.repo.get_config()
+    alerts = await orch.repo.list_alerts(cfg.execution_mode, include_inactive=True)
+    return {
+        "items": [
+            {
+                "id": a.id,
+                "symbol": a.symbol,
+                "direction": a.direction.value,
+                "price_low": float(a.price_low),
+                "price_high": float(a.price_high),
+                "intent_note": a.intent_note,
+                "status": a.status.value,
+                "last_triggered_at": a.last_triggered_at,
+                "expires_at": a.expires_at,
+                "created_at": a.created_at,
+            }
+            for a in alerts
+        ]
+    }
+
+
+@router.get("/api/logs/decisions")
+async def logs_decisions(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    orch = _orch(request)
+    cfg = await orch.repo.get_config()
+    items, total = await orch.repo.list_decision_logs(cfg.execution_mode, page, page_size)
+    return {"total": total, "page": page, "items": items}
+
+
+@router.get("/api/reflections")
+async def get_reflections(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    orch = _orch(request)
+    cfg = await orch.repo.get_config()
+    refs = await orch.repo.list_reflections(cfg.execution_mode, limit=50)
+    return {
+        "items": [
+            {
+                "id": r.id,
+                "position_id": r.position_id,
+                "symbol": r.symbol,
+                "regime_tag": r.regime_tag,
+                "outcome_tag": r.outcome_tag,
+                "realized_pnl_usdt": round(float(r.realized_pnl_usdt), 2),
+                "r_multiple": round(float(r.r_multiple), 2) if r.r_multiple is not None else None,
+                "mae_pct": round(float(r.mae_pct), 2) if r.mae_pct is not None else None,
+                "mfe_pct": round(float(r.mfe_pct), 2) if r.mfe_pct is not None else None,
+                "holding_minutes": r.holding_minutes,
+                "what_worked": r.what_worked,
+                "what_failed": r.what_failed,
+                "actionable_rule": r.actionable_rule,
+                "created_at": r.created_at,
+            }
+            for r in refs
+        ]
+    }
+
+
+# ── Engine Controls ──────────────────────────────────────────────────────────
+
+@router.post("/api/control/start")
+async def control_start(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    try:
+        return await _orch(request).start_engine()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/control/pause")
+async def control_pause(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    return await _orch(request).pause_engine()
+
+
+@router.post("/api/control/stop")
+async def control_stop(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    return await _orch(request).stop_engine()
+
+
+class KillSwitchBody(BaseModel):
+    confirm: str
+
+
+@router.post("/api/control/kill-switch")
+async def control_kill_switch(
+    body: KillSwitchBody, request: Request, _user: str = Depends(require_auth)
+) -> dict[str, Any]:
+    if body.confirm != "KILL":
+        raise HTTPException(status_code=400, detail="请传入 {\"confirm\": \"KILL\"} 确认紧急全平")
+    return await _orch(request).kill_switch()
+
+
+@router.post("/api/control/reset-breaker")
+async def control_reset_breaker(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    return await _orch(request).reset_circuit_breaker()
+
+
+@router.post("/api/control/manual-wake")
+async def control_manual_wake(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    queued = await _orch(request).manual_wake()
+    return {"queued": queued}
+
+
+# ── Configuration ────────────────────────────────────────────────────────────
+
+def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
+    chief = cfg.llm_config.chief
+    helper = cfg.llm_config.helper
+    bn_key = box.decrypt(cfg.binance_api_key_enc) if cfg.binance_api_key_enc else ""
+    bn_sec = box.decrypt(cfg.binance_api_secret_enc) if cfg.binance_api_secret_enc else ""
+    c_key = box.decrypt(chief.api_key_enc) if chief.api_key_enc else ""
+    h_key = box.decrypt(helper.api_key_enc) if helper.api_key_enc else ""
+    chief_agy = resolve_agy_binary(chief.base_url if chief.is_keyless else None)
+    default_agy = resolve_agy_binary(None)
+    return {
+        "engine_state": cfg.engine_state.value,
+        "execution_mode": cfg.execution_mode.value,
+        "capital_mode": cfg.capital_mode.value,
+        "initial_principal_usdt": float(cfg.initial_principal_usdt),
+        "whitelist_symbols": cfg.whitelist_symbols,
+        "risk_params": cfg.risk_params.to_dict(),
+        "agy_cli_detected": bool(default_agy or chief_agy),
+        "agy_cli_path": default_agy or chief_agy,
+        "llm_config": {
+            "chief": {
+                "provider": chief.provider,
+                "model": chief.model,
+                "base_url": chief.base_url,
+                "api_key_masked": box.mask_secret(c_key),
+                "has_api_key": bool(c_key),
+                "is_keyless": chief.is_keyless,
+                "is_configured": chief.is_configured,
+                "input_cost_per_1m": chief.input_cost_per_1m,
+                "output_cost_per_1m": chief.output_cost_per_1m,
+            },
+            "helper": {
+                "provider": helper.provider,
+                "model": helper.model,
+                "base_url": helper.base_url,
+                "api_key_masked": box.mask_secret(h_key),
+                "has_api_key": bool(h_key),
+                "is_keyless": helper.is_keyless,
+                "is_configured": helper.is_configured,
+                "input_cost_per_1m": helper.input_cost_per_1m,
+                "output_cost_per_1m": helper.output_cost_per_1m,
+            },
+        },
+        "binance_api_key_masked": box.mask_secret(bn_key),
+        "has_binance_credentials": bool(bn_key and bn_sec),
+        "updated_at": cfg.updated_at,
+    }
+
+
+@router.get("/api/config")
+async def get_config(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    cfg = await _orch(request).repo.get_config()
+    return _serialize_config_masked(cfg, _box(request))
+
+
+class LLMSlotUpdate(BaseModel):
+    provider: str | None = None
+    model: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    input_cost_per_1m: float | None = None
+    output_cost_per_1m: float | None = None
+
+
+class ConfigUpdateBody(BaseModel):
+    capital_mode: str | None = None
+    initial_principal_usdt: float | None = Field(default=None, gt=0)
+    whitelist_symbols: list[str] | None = None
+    risk_params: dict[str, Any] | None = None
+    chief_llm: LLMSlotUpdate | None = None
+    helper_llm: LLMSlotUpdate | None = None
+    binance_api_key: str | None = None
+    binance_api_secret: str | None = None
+    new_admin_password: str | None = Field(default=None, min_length=6)
+
+
+@router.put("/api/config")
+async def update_config(
+    body: ConfigUpdateBody, request: Request, _user: str = Depends(require_auth)
+) -> dict[str, Any]:
+    orch = _orch(request)
+    box = _box(request)
+    cfg = await orch.repo.get_config()
+    updates: dict[str, Any] = {}
+
+    if body.capital_mode is not None:
+        updates["capital_mode"] = CapitalMode(body.capital_mode)
+    if body.initial_principal_usdt is not None:
+        updates["initial_principal_usdt"] = D(body.initial_principal_usdt)
+    if body.whitelist_symbols is not None:
+        cleaned = [s.upper().strip() for s in body.whitelist_symbols if s.strip()]
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="白名单至少保留一个交易对")
+        updates["whitelist_symbols"] = cleaned
+        for sym in cleaned:
+            orch.cache.ensure_symbol(sym)
+    if body.risk_params is not None:
+        merged = cfg.risk_params.to_dict()
+        merged.update(body.risk_params)
+        updates["risk_params"] = RiskParams.from_dict(merged)
+
+    def _merge_slot(cur: LLMProviderSlot, upd: LLMSlotUpdate | None) -> LLMProviderSlot:
+        if upd is None:
+            return cur
+        return LLMProviderSlot(
+            provider=upd.provider if upd.provider is not None else cur.provider,
+            model=upd.model if upd.model is not None else cur.model,
+            base_url=upd.base_url if upd.base_url is not None else cur.base_url,
+            api_key_enc=(
+                box.encrypt(upd.api_key) if upd.api_key else cur.api_key_enc
+            ),
+            input_cost_per_1m=(
+                upd.input_cost_per_1m if upd.input_cost_per_1m is not None else cur.input_cost_per_1m
+            ),
+            output_cost_per_1m=(
+                upd.output_cost_per_1m if upd.output_cost_per_1m is not None else cur.output_cost_per_1m
+            ),
+        )
+
+    if body.chief_llm is not None or body.helper_llm is not None:
+        updates["llm_config"] = LLMConfig(
+            chief=_merge_slot(cfg.llm_config.chief, body.chief_llm),
+            helper=_merge_slot(cfg.llm_config.helper, body.helper_llm),
+        )
+
+    if body.binance_api_key:
+        updates["binance_api_key_enc"] = box.encrypt(body.binance_api_key)
+    if body.binance_api_secret:
+        updates["binance_api_secret_enc"] = box.encrypt(body.binance_api_secret)
+    if body.new_admin_password:
+        updates["admin_password_hash"] = hash_password(body.new_admin_password)
+
+    new_cfg = await orch.repo.update_config(**updates)
+    return _serialize_config_masked(new_cfg, box)
+
+
+class SwitchModeBody(BaseModel):
+    mode: str
+
+
+@router.post("/api/config/switch-mode")
+async def switch_mode(
+    body: SwitchModeBody, request: Request, _user: str = Depends(require_auth)
+) -> dict[str, Any]:
+    try:
+        target = ExecutionMode(body.mode.upper())
+        return await _orch(request).switch_mode(target)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class ResetPaperBody(BaseModel):
+    principal_usdt: float | None = Field(default=None, gt=0)
+
+
+class TestLLMBody(BaseModel):
+    role: Literal["chief", "helper"] = "chief"
+    provider: str | None = None
+    model: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+
+
+class _PingOutput(BaseModel):
+    ok: bool
+    reply: str
+
+
+@router.post("/api/config/test-llm")
+async def test_llm_connectivity(
+    body: TestLLMBody, request: Request, _user: str = Depends(require_auth)
+) -> dict[str, Any]:
+    orch = _orch(request)
+    box = _box(request)
+    cfg = await orch.repo.get_config()
+    base_slot = cfg.llm_config.chief if body.role == "chief" else cfg.llm_config.helper
+    slot = LLMProviderSlot(
+        provider=body.provider if body.provider is not None else base_slot.provider,
+        model=body.model if body.model is not None else base_slot.model,
+        base_url=body.base_url if body.base_url is not None else base_slot.base_url,
+        api_key_enc=box.encrypt(body.api_key) if body.api_key else base_slot.api_key_enc,
+        input_cost_per_1m=base_slot.input_cost_per_1m,
+        output_cost_per_1m=base_slot.output_cost_per_1m,
+    )
+    res = await orch.llm_router.invoke_structured(
+        slot,
+        '你是一个连通性测试助手，仅输出严格 JSON: {"ok": true, "reply": "connected"}',
+        "请返回连通性确认 JSON",
+        _PingOutput,
+        temperature=0.0,
+    )
+    return {
+        "ok": res.status == "SUCCESS" and res.parsed is not None,
+        "status": res.status,
+        "model": res.model_name,
+        "latency_ms": res.latency_ms,
+        "prompt_tokens": res.prompt_tokens,
+        "completion_tokens": res.completion_tokens,
+        "reply": res.parsed.reply if res.parsed else None,
+        "error": res.error,
+    }
+
+
+@router.post("/api/paper/reset")
+async def paper_reset(
+    body: ResetPaperBody, request: Request, _user: str = Depends(require_auth)
+) -> dict[str, Any]:
+    p0 = D(body.principal_usdt) if body.principal_usdt is not None else None
+    return await _orch(request).reset_paper(p0)
+
+
+# ── WebSocket Stream ─────────────────────────────────────────────────────────
+
+@router.websocket("/ws/stream")
+async def ws_stream(ws: WebSocket) -> None:
+    token = extract_token_from_ws(ws)
+    secret = ws.app.state.jwt_secret
+    if not token or decode_access_token(token, secret) is None:
+        await ws.close(code=4401)
+        return
+    hub = ws.app.state.ws_hub
+    await hub.connect(ws)
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        hub.disconnect(ws)
+    except Exception:
+        hub.disconnect(ws)

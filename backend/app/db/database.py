@@ -1,0 +1,264 @@
+"""Async SQLite (WAL) connection manager and schema initialization."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import aiosqlite
+
+from app.config import get_admin_initial_password, get_db_path, hash_password
+from app.domain.models import LLMConfig, RiskParams, utc_now_iso
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS system_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    engine_state TEXT NOT NULL DEFAULT 'STOPPED',
+    execution_mode TEXT NOT NULL DEFAULT 'PAPER',
+    capital_mode TEXT NOT NULL DEFAULT 'COMPOUND',
+    initial_principal_usdt REAL NOT NULL DEFAULT 1000.0,
+    whitelist_symbols_json TEXT NOT NULL DEFAULT '["BTCUSDT","ETHUSDT","SOLUSDT"]',
+    risk_params_json TEXT NOT NULL,
+    llm_config_json TEXT NOT NULL,
+    binance_api_key_enc TEXT,
+    binance_api_secret_enc TEXT,
+    admin_password_hash TEXT NOT NULL,
+    cooldown_until TEXT,
+    hwm_equity_usdt REAL NOT NULL DEFAULT 1000.0,
+    day_start_equity_usdt REAL NOT NULL DEFAULT 1000.0,
+    day_start_date_utc TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS equity_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    principal_usdt REAL NOT NULL,
+    realized_pnl_usdt REAL NOT NULL,
+    unrealized_pnl_usdt REAL NOT NULL,
+    locked_profit_usdt REAL NOT NULL DEFAULT 0.0,
+    equity_total_usdt REAL NOT NULL,
+    sizing_base_usdt REAL NOT NULL,
+    used_margin_usdt REAL NOT NULL,
+    open_risk_usdt REAL NOT NULL,
+    hwm_usdt REAL NOT NULL,
+    drawdown_pct REAL NOT NULL,
+    total_fees_usdt REAL NOT NULL DEFAULT 0.0,
+    total_funding_usdt REAL NOT NULL DEFAULT 0.0
+);
+CREATE INDEX IF NOT EXISTS idx_equity_ts ON equity_snapshots(mode, timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS trade_theses (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    status TEXT NOT NULL,
+    market_regime TEXT NOT NULL,
+    htf_bias TEXT NOT NULL,
+    entry_logic TEXT NOT NULL,
+    invalidation_price REAL NOT NULL,
+    tp_stages_json TEXT NOT NULL,
+    expected_horizon TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    latest_management_note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_theses_status ON trade_theses(mode, status);
+
+CREATE TABLE IF NOT EXISTS positions (
+    id TEXT PRIMARY KEY,
+    thesis_id TEXT NOT NULL REFERENCES trade_theses(id),
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    status TEXT NOT NULL,
+    leverage INTEGER NOT NULL,
+    margin_mode TEXT NOT NULL DEFAULT 'ISOLATED',
+    qty_open REAL NOT NULL,
+    qty_remaining REAL NOT NULL,
+    avg_entry_price REAL NOT NULL,
+    avg_exit_price REAL,
+    initial_stop_loss REAL NOT NULL,
+    current_stop_loss REAL NOT NULL,
+    liquidation_price REAL NOT NULL,
+    margin_used_usdt REAL NOT NULL,
+    initial_risk_usdt REAL NOT NULL,
+    realized_pnl_usdt REAL NOT NULL DEFAULT 0.0,
+    unrealized_pnl_usdt REAL NOT NULL DEFAULT 0.0,
+    fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
+    funding_paid_usdt REAL NOT NULL DEFAULT 0.0,
+    mae_price REAL,
+    mfe_price REAL,
+    r_multiple REAL,
+    close_reason TEXT,
+    opened_at TEXT NOT NULL,
+    closed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_positions_mode_status ON positions(mode, status);
+CREATE INDEX IF NOT EXISTS idx_positions_opened ON positions(mode, opened_at DESC);
+
+CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    client_order_id TEXT NOT NULL UNIQUE,
+    exchange_order_id TEXT,
+    position_id TEXT REFERENCES positions(id),
+    thesis_id TEXT REFERENCES trade_theses(id),
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    order_purpose TEXT NOT NULL,
+    order_type TEXT NOT NULL,
+    side TEXT NOT NULL,
+    reduce_only INTEGER NOT NULL DEFAULT 0,
+    requested_price REAL,
+    stop_price REAL,
+    avg_fill_price REAL,
+    qty REAL NOT NULL,
+    filled_qty REAL NOT NULL DEFAULT 0.0,
+    fee_usdt REAL NOT NULL DEFAULT 0.0,
+    status TEXT NOT NULL,
+    expire_at TEXT,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_orders_mode_status ON orders(mode, status);
+CREATE INDEX IF NOT EXISTS idx_orders_pos ON orders(position_id);
+
+CREATE TABLE IF NOT EXISTS price_watch_alerts (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    price_low REAL NOT NULL,
+    price_high REAL NOT NULL,
+    intent_note TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    last_triggered_at TEXT,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_active ON price_watch_alerts(mode, status, symbol);
+
+CREATE TABLE IF NOT EXISTS ai_decision_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    role TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    trigger_summary TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    market_assessment TEXT,
+    inner_monologue TEXT,
+    raw_actions_json TEXT,
+    risk_audit_json TEXT,
+    execution_results_json TEXT,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_logs_created ON ai_decision_logs(mode, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS trade_reflections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    position_id TEXT NOT NULL UNIQUE REFERENCES positions(id),
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    regime_tag TEXT NOT NULL,
+    outcome_tag TEXT NOT NULL,
+    realized_pnl_usdt REAL NOT NULL,
+    r_multiple REAL,
+    mae_pct REAL,
+    mfe_pct REAL,
+    holding_minutes INTEGER,
+    what_worked TEXT NOT NULL,
+    what_failed TEXT NOT NULL,
+    actionable_rule TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, regime_tag, created_at DESC);
+"""
+
+
+class Database:
+    """Single-process async SQLite WAL database wrapper."""
+
+    def __init__(self, db_path: Path | str | None = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else get_db_path()
+        self._conn: aiosqlite.Connection | None = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("Database is not connected; call connect() first")
+        return self._conn
+
+    async def connect(self) -> None:
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(str(self.db_path))
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode = WAL;")
+        await self._conn.execute("PRAGMA synchronous = NORMAL;")
+        await self._conn.execute("PRAGMA foreign_keys = ON;")
+        await self._conn.execute("PRAGMA cache_size = -16000;")
+        await self._conn.execute("PRAGMA busy_timeout = 5000;")
+        await self._conn.executescript(SCHEMA_SQL)
+        await self._seed_default_config()
+        await self._conn.commit()
+
+    async def _seed_default_config(self) -> None:
+        cur = await self.conn.execute("SELECT id FROM system_config WHERE id = 1")
+        row = await cur.fetchone()
+        if row is not None:
+            return
+        now = utc_now_iso()
+        today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        password_hash = hash_password(get_admin_initial_password())
+        await self.conn.execute(
+            """
+            INSERT INTO system_config (
+                id, engine_state, execution_mode, capital_mode,
+                initial_principal_usdt, whitelist_symbols_json,
+                risk_params_json, llm_config_json,
+                binance_api_key_enc, binance_api_secret_enc,
+                admin_password_hash, cooldown_until,
+                hwm_equity_usdt, day_start_equity_usdt, day_start_date_utc,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                1,
+                "STOPPED",
+                "PAPER",
+                "COMPOUND",
+                1000.0,
+                json.dumps(["BTCUSDT", "ETHUSDT", "SOLUSDT"]),
+                json.dumps(RiskParams().to_dict()),
+                json.dumps(LLMConfig().to_dict()),
+                None,
+                None,
+                password_hash,
+                None,
+                1000.0,
+                1000.0,
+                today_utc,
+                now,
+            ),
+        )
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    async def get_journal_mode(self) -> str:
+        cur = await self.conn.execute("PRAGMA journal_mode;")
+        row = await cur.fetchone()
+        return str(row[0]).lower() if row else ""
