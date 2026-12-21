@@ -209,7 +209,7 @@ class PaperBroker:
             await self.repo.upsert_thesis(th)
 
         if self.on_fill_or_close is not None:
-            await self.on_fill_or_close(position.symbol, f"市价开仓成交 {position.symbol} {position.side.value} {qty} @ {fill_price}")
+            await self.on_fill_or_close(position.symbol, f"Market entry filled: {position.symbol} {position.side.value} {qty} @ {fill_price}")
         return BracketResult(
             position=position,
             entry_order=entry_order,
@@ -519,7 +519,7 @@ class PaperBroker:
         if self.on_fill_or_close is not None:
             await self.on_fill_or_close(
                 pos.symbol,
-                f"{reason}: {pos.symbol} 成交 {close_qty} @ {fill_price}, 净盈亏 {net_pnl:.2f} USDT",
+                f"{reason}: {pos.symbol} closed {close_qty} @ {fill_price}, net PnL {net_pnl:.2f} USDT",
             )
         return exit_order
 
@@ -723,7 +723,7 @@ class PaperBroker:
         if self.on_fill_or_close is not None:
             await self.on_fill_or_close(
                 pos.symbol,
-                f"限价开仓成交 {pos.symbol} {pos.side.value} {order.qty} @ {fill_price}",
+                f"Limit entry filled: {pos.symbol} {pos.side.value} {order.qty} @ {fill_price}",
             )
 
     async def settle_funding_if_due(self, utc_now: datetime | None = None) -> Decimal:

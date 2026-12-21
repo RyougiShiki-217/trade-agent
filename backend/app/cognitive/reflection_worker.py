@@ -49,24 +49,24 @@ def _deterministic_fallback(pos: Position, r_mult: Decimal | None) -> Reflection
     pnl = pos.realized_pnl_usdt
     if r_mult is not None and r_mult >= Decimal("0.8"):
         tag = "WIN_EXECUTED_WELL"
-        worked = f"顺势执行并实现 {r_mult:.2f}R 正收益。"
-        failed = "继续关注是否过早止盈导致错失更大趋势段。"
-        rule = "盈利达 1R 后及时推保本损并保留尾仓跟踪结构。"
+        worked = f"Executed with trend confluence and captured +{r_mult:.2f}R."
+        failed = "Monitor whether partial targets exited too early during strong continuation."
+        rule = "Move stop-loss to breakeven at +1.0R and trail a runner behind structural swings."
     elif pnl > Decimal("0"):
         tag = "WIN_LUCKY"
-        worked = f"成功落袋盈利 {pnl:.2f} USDT。"
-        failed = "实际盈亏比偏小，需核查入场位置与目标设置。"
-        rule = "仅在预期盈亏比 >= 1.5 时扣动扳机。"
+        worked = f"Closed in net profit (+{pnl:.2f} USDT)."
+        failed = "Realized R-multiple was below target; review entry timing and target placement."
+        rule = "Only pull the trigger when expected net R:R to structural target is >= 1.5."
     elif pnl < Decimal("-0.5"):
         tag = "LOSS_NORMAL_RISK"
-        worked = f"严格按硬风控止损控制亏损于 {pnl:.2f} USDT，未扛单。"
-        failed = f"入场时机或止损缓冲偏弱（平仓原因：{pos.close_reason}）。"
-        rule = "确认 4H/1H 共振且 CVD 未背离后再顺势入场。"
+        worked = f"Respected hard stop-loss and capped loss at {pnl:.2f} USDT without holding losers."
+        failed = f"Entry timing or volatility buffer was suboptimal (close reason: {pos.close_reason})."
+        rule = "Wait for 4H/1H trend alignment with non-divergent 15m CVD before entering."
     else:
         tag = "BREAKEVEN"
-        worked = "及时保本离场保护本金。"
-        failed = "行情缺乏动能或入场略早。"
-        rule = "震荡区间内耐心等待边缘价格闹钟触发。"
+        worked = "Protected principal with a scratch/breakeven exit."
+        failed = "Follow-through momentum stalled after entry."
+        rule = "In ranging regimes, wait patiently for price watch alerts at range extremes."
     return ReflectionOutput(
         outcome_tag=tag,
         what_worked=worked,

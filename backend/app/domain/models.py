@@ -473,7 +473,7 @@ class TradeReflection:
 @dataclass
 class MacroHazardState:
     hazard_level: HazardLevel = HazardLevel.NORMAL
-    summary: str = "暂无高影响宏观或突发黑天鹅告警。"
+    summary: str = "No high-impact macro events or black-swan hazards detected."
     next_high_impact_event: str | None = None
     minutes_to_event: int | None = None
     fear_greed_index: int | None = None

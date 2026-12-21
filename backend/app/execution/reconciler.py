@@ -100,7 +100,7 @@ class StateReconciler:
 
                 await self.reflection_worker.reflect_closed_position(pos)
                 if self.on_event is not None:
-                    await self.on_event(pos.symbol, f"外部平仓对账完成: {pos.symbol}")
+                    await self.on_event(pos.symbol, f"External close reconciled: {pos.symbol}")
                 continue
 
             # Update unrealized PnL & qty from exchange

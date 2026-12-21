@@ -648,8 +648,8 @@ async def test_llm_connectivity(
     )
     res = await orch.llm_router.invoke_structured(
         slot,
-        '你是一个连通性测试助手，仅输出严格 JSON: {"ok": true, "reply": "connected"}',
-        "请返回连通性确认 JSON",
+        'You are a connectivity check assistant. Output strictly valid JSON only: {"ok": true, "reply": "connected"}',
+        "Return the connectivity confirmation JSON.",
         _PingOutput,
         temperature=0.0,
     )

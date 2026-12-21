@@ -335,7 +335,7 @@ class TraderAgent:
                     direction=AlertDirection(act.direction or "ENTER_ZONE"),
                     price_low=D(act.price_low),
                     price_high=D(act.price_high),
-                    intent_note=act.intent_note or act.reason or "关注价位触发",
+                    intent_note=act.intent_note or act.reason or "Price watch level triggered",
                     status=AlertStatus.ACTIVE,
                     last_triggered_at=None,
                     expires_at=exp,
@@ -389,7 +389,7 @@ class TraderAgent:
                             th.invalidation_price = new_sl
                         if new_tps is not None:
                             th.tp_stages = new_tps
-                        th.latest_management_note = act.reason or "更新止盈止损"
+                        th.latest_management_note = act.reason or "Updated TP/SL"
                         th.updated_at = now
                         await self.repo.upsert_thesis(th)
                 return {"action": atype.value, "symbol": act.symbol, "ok": True, "detail": act.reason or "已更新 TPSL"}
@@ -407,7 +407,7 @@ class TraderAgent:
                     status=ThesisStatus.PENDING,
                     market_regime=th_spec.market_regime if th_spec else "UNSPECIFIED",
                     htf_bias=th_spec.htf_bias if th_spec else side.value,
-                    entry_logic=th_spec.entry_logic if th_spec else (act.reason or "AI 决策"),
+                    entry_logic=th_spec.entry_logic if th_spec else (act.reason or "AI entry decision"),
                     invalidation_price=D(th_spec.invalidation_price if th_spec else act.stop_loss),
                     tp_stages=tp_stages,
                     expected_horizon=th_spec.expected_horizon if th_spec else "4h-24h",
