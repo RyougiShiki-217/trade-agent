@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS system_config (
     llm_config_json TEXT NOT NULL,
     binance_api_key_enc TEXT,
     binance_api_secret_enc TEXT,
+    binance_env TEXT NOT NULL DEFAULT 'MAINNET',
+    proxy_url_enc TEXT,
     admin_password_hash TEXT NOT NULL,
     cooldown_until TEXT,
     hwm_equity_usdt REAL NOT NULL DEFAULT 1000.0,
@@ -210,8 +212,21 @@ class Database:
         await self._conn.execute("PRAGMA cache_size = -16000;")
         await self._conn.execute("PRAGMA busy_timeout = 5000;")
         await self._conn.executescript(SCHEMA_SQL)
+        await self._migrate_schema()
         await self._seed_default_config()
         await self._conn.commit()
+
+    async def _migrate_schema(self) -> None:
+        cur = await self.conn.execute("PRAGMA table_info(system_config);")
+        cols = {str(r[1]) for r in await cur.fetchall()}
+        if "binance_env" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE system_config ADD COLUMN binance_env TEXT NOT NULL DEFAULT 'MAINNET';"
+            )
+        if "proxy_url_enc" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE system_config ADD COLUMN proxy_url_enc TEXT;"
+            )
 
     async def _seed_default_config(self) -> None:
         cur = await self.conn.execute("SELECT id FROM system_config WHERE id = 1")

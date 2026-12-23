@@ -11,6 +11,7 @@ from app.db.database import Database
 from app.domain.enums import (
     AlertDirection,
     AlertStatus,
+    BinanceEnv,
     CapitalMode,
     EngineState,
     ExecutionMode,
@@ -51,6 +52,13 @@ class Repository:
         row = await cur.fetchone()
         if row is None:
             raise RuntimeError("system_config row 1 missing")
+        raw_env = str(row["binance_env"] or "MAINNET").upper()
+        if raw_env == "TESTNET":
+            binance_env = BinanceEnv.DEMO
+        elif raw_env == "DEMO":
+            binance_env = BinanceEnv.DEMO
+        else:
+            binance_env = BinanceEnv.MAINNET
         return SystemConfig(
             engine_state=EngineState(row["engine_state"]),
             execution_mode=ExecutionMode(row["execution_mode"]),
@@ -67,6 +75,8 @@ class Repository:
             day_start_equity_usdt=D(row["day_start_equity_usdt"]),
             day_start_date_utc=row["day_start_date_utc"],
             updated_at=row["updated_at"],
+            binance_env=binance_env,
+            proxy_url_enc=row["proxy_url_enc"],
         )
 
     async def update_config(self, **fields: Any) -> SystemConfig:
@@ -80,6 +90,8 @@ class Repository:
             "llm_config": lambda v: json.dumps(v.to_dict() if isinstance(v, LLMConfig) else v),
             "binance_api_key_enc": lambda v: v,
             "binance_api_secret_enc": lambda v: v,
+            "binance_env": lambda v: v.value if isinstance(v, BinanceEnv) else str(v).upper(),
+            "proxy_url_enc": lambda v: v,
             "admin_password_hash": lambda v: v,
             "cooldown_until": lambda v: v,
             "hwm_equity_usdt": lambda v: float(D(v)),

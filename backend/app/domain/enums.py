@@ -17,6 +17,11 @@ class ExecutionMode(str, Enum):
     LIVE = "LIVE"
 
 
+class BinanceEnv(str, Enum):
+    MAINNET = "MAINNET"
+    DEMO = "DEMO"
+
+
 class CapitalMode(str, Enum):
     COMPOUND = "COMPOUND"
     SIMPLE = "SIMPLE"

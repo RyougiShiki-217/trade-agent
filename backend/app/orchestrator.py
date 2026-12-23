@@ -19,6 +19,7 @@ from app.db.repositories import Repository
 from app.domain.enums import (
     AlertDirection,
     AlertStatus,
+    BinanceEnv,
     DecisionRole,
     DrawdownStatus,
     EngineState,
@@ -28,10 +29,11 @@ from app.domain.enums import (
     ThesisStatus,
     TriggerType,
 )
-from app.domain.models import D, EquitySnapshot, MacroHazardState, utc_now_iso
+from app.domain.models import D, EquitySnapshot, MacroHazardState, SystemConfig, utc_now_iso
 from app.domain.schemas import NewsHazardOutput
 from app.execution.binance_live_broker import BinanceLiveBroker
 from app.execution.broker import IBroker
+from app.execution.ccxt_utils import normalize_proxy_url
 from app.execution.paper_broker import PaperBroker
 from app.execution.reconciler import StateReconciler
 from app.perception.binance_ws import BinanceWebSocketHub, MarketDataCache
@@ -124,9 +126,25 @@ class TradingOrchestrator:
             except Exception:
                 pass
 
+    def _sync_proxy_and_env_fields(self, cfg: SystemConfig) -> tuple[BinanceEnv, str | None]:
+        raw_proxy = self.secret_box.decrypt(cfg.proxy_url_enc) if cfg.proxy_url_enc else None
+        norm_proxy = normalize_proxy_url(raw_proxy) if raw_proxy else None
+        return cfg.binance_env, norm_proxy
+
+    async def apply_network_config(self) -> None:
+        cfg = await self.repo.get_config()
+        b_env, norm_proxy = self._sync_proxy_and_env_fields(cfg)
+        await self.deriv_poller.reconfigure(b_env, norm_proxy)
+        await self.ws_hub.reconfigure(b_env, norm_proxy)
+
     async def startup(self) -> None:
         cfg = await self.repo.get_config()
         self._active_mode = cfg.execution_mode
+        b_env, norm_proxy = self._sync_proxy_and_env_fields(cfg)
+        self.ws_hub.binance_env = b_env
+        self.ws_hub.proxy_url = norm_proxy
+        self.deriv_poller.binance_env = b_env
+        self.deriv_poller.proxy_url = norm_proxy
         for sym in cfg.whitelist_symbols:
             self.cache.ensure_symbol(sym)
         await self.paper_broker.initialize(cfg.whitelist_symbols)
@@ -154,6 +172,7 @@ class TradingOrchestrator:
         await self.news_worker.stop()
         await self.deriv_poller.stop()
         await self.ws_hub.stop()
+        await self.live_broker.close()
 
     # ── Lifecycle Controls ───────────────────────────────────────────────────
 

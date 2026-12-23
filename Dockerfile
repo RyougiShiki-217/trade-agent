@@ -17,7 +17,7 @@ WORKDIR /app
 COPY backend/pyproject.toml ./backend/
 RUN pip install --no-cache-dir \
     fastapi uvicorn pydantic httpx websockets aiosqlite numpy \
-    cryptography PyJWT argon2-cffi python-multipart
+    cryptography PyJWT argon2-cffi python-multipart "ccxt>=4.4.0" "aiohttp-socks>=0.9.0" "socksio>=1.0.0"
 
 COPY backend/app ./backend/app
 COPY --from=frontend-builder /src/frontend/dist ./frontend/dist

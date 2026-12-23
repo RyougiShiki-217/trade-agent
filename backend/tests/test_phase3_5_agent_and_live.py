@@ -194,8 +194,12 @@ async def test_trader_agent_closed_loop_with_mock_llm(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_binance_live_broker_rollback_and_place_before_cancel(tmp_path: Path) -> None:
+    import urllib.parse
+    from app.execution.ccxt_utils import ccxt_errors, create_binanceusdm_client
+
     db = Database(tmp_path / "live.db")
     await db.connect()
+    ex = create_binanceusdm_client(api_key="test_key", api_secret="test_secret")
     try:
         repo = Repository(db)
         box = SecretBox(data_dir=tmp_path)
@@ -205,60 +209,113 @@ async def test_binance_live_broker_rollback_and_place_before_cancel(tmp_path: Pa
             binance_api_secret_enc=box.encrypt("test_secret"),
         )
 
-        calls: list[tuple[str, str, dict[str, Any]]] = []
+        calls: list[tuple[str, str, dict[str, str]]] = []
         fail_sl = {"active": True}
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            path = request.url.path
-            params = dict(request.url.params)
-            calls.append((request.method, path, params))
+        async def mock_fetch(url: str, method: str = "GET", headers: Any = None, body: Any = None) -> Any:
+            parsed = urllib.parse.urlparse(url)
+            path = parsed.path
+            params: dict[str, str] = {
+                k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()
+            }
+            if isinstance(body, str) and body:
+                for k, v in urllib.parse.parse_qs(body).items():
+                    params[k] = v[0]
+            elif isinstance(body, dict):
+                for k, v in body.items():
+                    params[k] = str(v)
+            calls.append((method.upper(), path, params))
 
             if path == "/fapi/v1/time":
-                return httpx.Response(200, json={"serverTime": 1700000000000})
+                return {"serverTime": 1700000000000}
             if path == "/fapi/v1/exchangeInfo":
-                return httpx.Response(
-                    200,
-                    json={
-                        "symbols": [
-                            {
-                                "symbol": "BTCUSDT",
-                                "maintMarginPercent": "0.4",
-                                "filters": [
-                                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
-                                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
-                                    {"filterType": "MIN_NOTIONAL", "notional": "100"},
-                                ],
-                            }
-                        ]
-                    },
-                )
+                return {
+                    "symbols": [
+                        {
+                            "symbol": "BTCUSDT",
+                            "pair": "BTCUSDT",
+                            "contractType": "PERPETUAL",
+                            "status": "TRADING",
+                            "baseAsset": "BTC",
+                            "quoteAsset": "USDT",
+                            "marginAsset": "USDT",
+                            "pricePrecision": 2,
+                            "quantityPrecision": 3,
+                            "baseAssetPrecision": 8,
+                            "quotePrecision": 8,
+                            "maintMarginPercent": "0.4",
+                            "requiredMarginPercent": "5.0",
+                            "orderTypes": [
+                                "LIMIT",
+                                "MARKET",
+                                "STOP",
+                                "STOP_MARKET",
+                                "TAKE_PROFIT",
+                                "TAKE_PROFIT_MARKET",
+                                "TRAILING_STOP_MARKET",
+                            ],
+                            "filters": [
+                                {"filterType": "PRICE_FILTER", "tickSize": "0.1", "minPrice": "0.1", "maxPrice": "1000000"},
+                                {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "1000"},
+                                {"filterType": "MIN_NOTIONAL", "notional": "100"},
+                            ],
+                        }
+                    ]
+                }
             if path == "/fapi/v1/positionSide/dual":
-                return httpx.Response(400, json={"code": -4059, "msg": "No need to change position side."})
+                raise ccxt_errors.BadRequest('binanceusdm {"code":-4059,"msg":"No need to change position side."}')
             if path == "/fapi/v1/marginType":
-                return httpx.Response(400, json={"code": -4046, "msg": "No need to change margin type."})
+                raise ccxt_errors.MarginModeAlreadySet('binanceusdm {"code":-4046,"msg":"No need to change margin type."}')
             if path == "/fapi/v1/leverage":
-                return httpx.Response(200, json={"leverage": int(params["leverage"])})
-            if path == "/fapi/v2/positionRisk":
-                return httpx.Response(200, json=[])
-            if path == "/fapi/v1/order" and request.method == "POST":
-                otype = params.get("type")
+                return {"leverage": int(params.get("leverage", "5")), "symbol": "BTCUSDT"}
+            if path in ("/fapi/v2/positionRisk", "/fapi/v3/positionRisk"):
+                return []
+            if path in ("/fapi/v1/algoOrder", "/fapi/v1/order") and method.upper() == "POST":
+                otype = str(params.get("type", "")).upper()
                 if otype == "STOP_MARKET" and fail_sl["active"]:
-                    return httpx.Response(400, json={"code": -2021, "msg": "Order would immediately trigger."})
-                return httpx.Response(
-                    200,
-                    json={
-                        "orderId": len(calls) + 1000,
-                        "clientOrderId": params.get("newClientOrderId", ""),
-                        "executedQty": params.get("quantity", "0.01"),
-                        "avgPrice": "96000.0",
-                    },
-                )
-            if path == "/fapi/v1/order" and request.method == "DELETE":
-                return httpx.Response(200, json={"status": "CANCELED"})
-            return httpx.Response(200, json=[])
+                    raise ccxt_errors.InvalidOrder('binanceusdm {"code":-2021,"msg":"Order would immediately trigger."}')
+                if path == "/fapi/v1/algoOrder":
+                    return {
+                        "algoId": len(calls) + 2000,
+                        "clientAlgoId": params.get("clientAlgoId", ""),
+                        "symbol": "BTCUSDT",
+                        "orderType": otype or "STOP_MARKET",
+                        "algoStatus": "NEW",
+                        "quantity": params.get("quantity", "0.01"),
+                        "triggerPrice": params.get("triggerPrice", "94000"),
+                    }
+                return {
+                    "orderId": len(calls) + 1000,
+                    "clientOrderId": params.get("newClientOrderId", ""),
+                    "symbol": "BTCUSDT",
+                    "type": otype or "MARKET",
+                    "status": "FILLED",
+                    "executedQty": params.get("quantity", "0.01"),
+                    "avgPrice": "96000.0",
+                }
+            if path == "/fapi/v1/openOrders":
+                return []
+            if path == "/fapi/v1/openAlgoOrders":
+                return [
+                    {
+                        "algoId": 2099,
+                        "clientAlgoId": "ta_sl_existing",
+                        "symbol": "BTCUSDT",
+                        "orderType": "STOP_MARKET",
+                        "algoStatus": "NEW",
+                        "quantity": "0.01",
+                        "triggerPrice": "94000",
+                    }
+                ]
+            if path in ("/fapi/v1/algoOrder", "/fapi/v1/order") and method.upper() == "DELETE":
+                return {"code": 200, "msg": "success"}
+            return []
 
-        broker = BinanceLiveBroker(repo, box, http_transport=httpx.MockTransport(handler))
+        ex.fetch = mock_fetch  # type: ignore[method-assign]
+        broker = BinanceLiveBroker(repo, box, ccxt_client=ex)
         await broker.initialize(["BTCUSDT"])  # -4059 and -4046 treated as OK
+        assert broker.symbol_rules["BTCUSDT"].tick_size == Decimal("0.1")
+        assert broker.symbol_rules["BTCUSDT"].step_size == Decimal("0.001")
 
         now = utc_now_iso()
         await repo.upsert_thesis(
@@ -298,12 +355,16 @@ async def test_binance_live_broker_rollback_and_place_before_cancel(tmp_path: Pa
                 )
             )
         rollback_calls = [
-            c for c in calls if c[1] == "/fapi/v1/order" and c[0] == "POST" and c[2].get("newClientOrderId", "").startswith("ta_rb_")
+            c for c in calls
+            if c[1] == "/fapi/v1/order"
+            and c[0] == "POST"
+            and c[2].get("newClientOrderId", "").startswith("ta_rb_")
         ]
         assert len(rollback_calls) == 1
         assert rollback_calls[0][2]["reduceOnly"] == "true"
 
-        # Case 2: SL succeeds, then update_tpsl places NEW SL before cancelling OLD SL
+        # Case 2: SL succeeds via CCXT algoOrder, open_orders merges trigger orders,
+        # and update_tpsl places NEW SL POST before cancelling OLD SL DELETE
         fail_sl["active"] = False
         calls.clear()
         res = await broker.open_bracket_order(
@@ -321,12 +382,17 @@ async def test_binance_live_broker_rollback_and_place_before_cancel(tmp_path: Pa
             )
         )
         assert res.stop_order.client_order_id.startswith("ta_sl_")
+
+        merged_open = await broker.get_exchange_open_orders_raw("BTCUSDT")
+        assert any(o["clientOrderId"] == "ta_sl_existing" and o["type"] == "STOP_MARKET" for o in merged_open)
+
         calls.clear()
         await broker.update_tpsl("BTCUSDT", D("95500"), None)
-        order_ops = [(m, p) for m, p, _ in calls if p == "/fapi/v1/order"]
-        assert order_ops[0][0] == "POST"  # New SL placed FIRST
-        assert order_ops[1][0] == "DELETE"  # Old SL cancelled AFTER
+        sl_ops = [(m, p) for m, p, _ in calls if p in ("/fapi/v1/algoOrder", "/fapi/v1/order")]
+        assert sl_ops[0][0] == "POST"  # New SL placed FIRST
+        assert sl_ops[1][0] == "DELETE"  # Old SL cancelled AFTER
     finally:
+        await ex.close()
         await db.close()
 
 

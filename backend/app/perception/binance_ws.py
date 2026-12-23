@@ -11,10 +11,17 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Awaitable, Callable
 
-import httpx
 import websockets
 
+from app.domain.enums import BinanceEnv
 from app.domain.models import D
+from app.execution.ccxt_utils import (
+    create_binanceusdm_client,
+    format_ws_proxy_url,
+    get_binance_ws_base,
+    normalize_proxy_url,
+    resolve_binance_proxy,
+)
 from app.perception.indicators import Candle
 
 logger = logging.getLogger(__name__)
@@ -191,11 +198,15 @@ class BinanceWebSocketHub:
         on_mark_price: MarkPriceCallback | None = None,
         on_candle_close: CandleCloseCallback | None = None,
         offline: bool = False,
+        binance_env: BinanceEnv = BinanceEnv.MAINNET,
+        proxy_url: str | None = None,
     ) -> None:
         self.cache = cache
         self.on_mark_price = on_mark_price
         self.on_candle_close = on_candle_close
         self.offline = offline
+        self.binance_env = binance_env
+        self.proxy_url = normalize_proxy_url(proxy_url) if proxy_url else None
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self.connected = False
@@ -209,21 +220,35 @@ class BinanceWebSocketHub:
             streams.append(f"{s}@aggTrade")
             for iv in INTERVALS:
                 streams.append(f"{s}@kline_{iv}")
-        return f"{BINANCE_WS_BASE}?streams={'/'.join(streams)}"
+        return f"{get_binance_ws_base(self.binance_env)}?streams={'/'.join(streams)}"
+
+    async def reconfigure(self, binance_env: BinanceEnv, proxy_url: str | None) -> None:
+        norm_proxy = normalize_proxy_url(proxy_url) if proxy_url else None
+        if binance_env == self.binance_env and norm_proxy == self.proxy_url:
+            return
+        was_running = self._task is not None and not self._task.done()
+        if was_running:
+            await self.stop()
+        self.binance_env = binance_env
+        self.proxy_url = norm_proxy
+        if was_running and not self.offline:
+            await self.start()
 
     async def backfill_klines(self, limit: int = 250) -> None:
         if self.offline:
             return
-        async with httpx.AsyncClient(base_url=BINANCE_FAPI_BASE, timeout=15.0) as client:
+        client = create_binanceusdm_client(
+            timeout_ms=15000,
+            binance_env=self.binance_env,
+            proxy_url=self.proxy_url,
+        )
+        try:
             for sym in self.cache.symbols:
                 for iv in INTERVALS:
                     try:
-                        resp = await client.get(
-                            "/fapi/v1/klines",
-                            params={"symbol": sym, "interval": iv, "limit": limit},
+                        raw = await client.fapiPublicGetKlines(
+                            {"symbol": sym, "interval": iv, "limit": limit}
                         )
-                        resp.raise_for_status()
-                        raw = resp.json()
                         candles = [
                             Candle(
                                 open_time_ms=int(k[0]),
@@ -245,6 +270,8 @@ class BinanceWebSocketHub:
                             self.cache.quotes[sym].last_update_monotonic = time.monotonic()
                     except Exception as exc:
                         logger.warning("Failed to backfill %s %s klines: %s", sym, iv, exc)
+        finally:
+            await client.close()
 
     async def start(self) -> None:
         if self.offline or (self._task is not None and not self._task.done()):
@@ -270,7 +297,13 @@ class BinanceWebSocketHub:
                 await self.backfill_klines()
                 url = self.build_stream_url()
                 logger.info("Connecting Binance WS (%d symbols)...", len(self.cache.symbols))
-                async with websockets.connect(url, ping_interval=20, ping_timeout=15) as ws:
+                ws_proxy = format_ws_proxy_url(resolve_binance_proxy(self.proxy_url))
+                async with websockets.connect(
+                    url,
+                    proxy=ws_proxy,
+                    ping_interval=20,
+                    ping_timeout=15,
+                ) as ws:
                     self.connected = True
                     backoff = 1.0
                     logger.info("Binance WS connected.")

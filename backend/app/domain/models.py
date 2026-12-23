@@ -12,6 +12,7 @@ from app.domain.enums import (
     AlertDirection,
     AlertStatus,
     AuditVerdict,
+    BinanceEnv,
     CapitalMode,
     DrawdownStatus,
     EngineState,
@@ -316,6 +317,8 @@ class SystemConfig:
     day_start_equity_usdt: Decimal
     day_start_date_utc: str
     updated_at: str
+    binance_env: BinanceEnv = BinanceEnv.MAINNET
+    proxy_url_enc: str | None = None
 
 
 @dataclass

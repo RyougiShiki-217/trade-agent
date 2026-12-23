@@ -19,6 +19,9 @@ dependencies = [
     "PyJWT>=2.8.0",
     "argon2-cffi>=21.0.0",
     "python-multipart>=0.0.12",
+    "ccxt>=4.4.0",
+    "aiohttp-socks>=0.9.0",
+    "socksio>=1.0.0",
 ]
 
 [project.optional-dependencies]
