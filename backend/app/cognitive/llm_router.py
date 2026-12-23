@@ -274,8 +274,43 @@ class LLMRouter:
     def __init__(self, secret_box: SecretBox, timeout_sec: float = 45.0) -> None:
         self.secret_box = secret_box
         self.timeout_sec = timeout_sec
+        self._active_calls = 0
+        self._idle_event = asyncio.Event()
+        self._idle_event.set()
+
+    @property
+    def active_calls(self) -> int:
+        return self._active_calls
+
+    async def wait_until_idle(self) -> None:
+        await self._idle_event.wait()
 
     async def invoke_structured(
+        self,
+        slot: LLMProviderSlot,
+        system_prompt: str,
+        user_prompt: str,
+        schema: type[T],
+        temperature: float = 0.2,
+        enable_web_search: bool = False,
+    ) -> LLMCallResult[T]:
+        self._active_calls += 1
+        self._idle_event.clear()
+        try:
+            return await self._invoke_structured_inner(
+                slot,
+                system_prompt,
+                user_prompt,
+                schema,
+                temperature=temperature,
+                enable_web_search=enable_web_search,
+            )
+        finally:
+            self._active_calls = max(0, self._active_calls - 1)
+            if self._active_calls == 0:
+                self._idle_event.set()
+
+    async def _invoke_structured_inner(
         self,
         slot: LLMProviderSlot,
         system_prompt: str,
@@ -433,6 +468,7 @@ class LLMRouter:
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=env,
+            start_new_session=True,
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=timeout)

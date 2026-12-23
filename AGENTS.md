@@ -23,18 +23,9 @@ pytest /root/trade-agent/backend/tests -v
 cd /root/trade-agent/frontend && bun run build
 # 如修改了依赖，先执行 bun install
 
-# 本地直接启动与停止（单进程 workers=1，起始端口 8000 被占用时自动递增）
-./start.sh        # 前台运行
-./start.sh -d     # 后台运行（日志写入 data/server.log）
-./stop.sh         # 优雅停止（支持 --docker / -f）
-# 或手动运行：
-cd /root/trade-agent/backend && \
-  TRADE_AGENT_DATA_DIR=../data \
-  python3 -m app.main --host 0.0.0.0 --port 8000
-
-# Docker 单容器构建、启动与停止（自动探测宿主机空闲端口）
-./start.sh --docker
-./stop.sh --docker
+# 启动与停止（仅支持单进程 workers=1 后台守护进程模式，起始端口 8000 被占用时自动递增）
+./start.sh        # 后台守护启动（日志写入 data/server.log，-d 参数仅保留兼容别名）
+./stop.sh         # 优雅停止（阻塞等待全部在途 AI 推理 / 网络请求完成后再退出，不会强杀）
 ```
 
 > 说明：离线调试或测试环境可设置 `TRADE_AGENT_OFFLINE=1` 禁止后台连接币安 WebSocket 与外部 RSS。

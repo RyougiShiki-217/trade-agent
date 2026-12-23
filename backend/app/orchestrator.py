@@ -238,27 +238,27 @@ class TradingOrchestrator:
         if not snaps:
             await self.record_equity_snapshot()
 
+    async def _drain_inflight_tasks(self) -> None:
+        """Block indefinitely until all active AI inference, reflection, and LLM requests finish."""
+        await self.scheduler.wait_current_in_flight()
+        while self._bg_reflection_tasks:
+            pending = list(self._bg_reflection_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+        await self.llm_router.wait_until_idle()
+
     async def shutdown(self) -> None:
         self._stop_bg.set()
+        await self.ws_hub.stop()
         if self._bg_task is not None:
-            self._bg_task.cancel()
-            try:
-                await self._bg_task
-            except asyncio.CancelledError:
-                pass
+            await self._bg_task
             self._bg_task = None
         await self.scheduler.stop()
-        if self._bg_reflection_tasks:
-            pending = list(self._bg_reflection_tasks)
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*pending, return_exceptions=True), timeout=5.0
-                )
-            except asyncio.TimeoutError:
-                logger.warning("Timed out waiting for %d reflection tasks on shutdown", len(pending))
         await self.news_worker.stop()
         await self.deriv_poller.stop()
-        await self.ws_hub.stop()
+        while self._bg_reflection_tasks:
+            pending = list(self._bg_reflection_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+        await self.llm_router.wait_until_idle()
         await self.live_broker.close()
 
     # ── Lifecycle Controls ───────────────────────────────────────────────────
@@ -292,6 +292,7 @@ class TradingOrchestrator:
 
     async def stop_engine(self) -> dict[str, Any]:
         cfg = await self.repo.update_config(engine_state=EngineState.STOPPED)
+        await self._drain_inflight_tasks()
         await self._emit("engine_state", {"state": cfg.engine_state.value, "mode": cfg.execution_mode.value})
         return {"state": cfg.engine_state.value}
 
@@ -332,6 +333,7 @@ class TradingOrchestrator:
         cfg = await self.repo.get_config()
         if cfg.engine_state == EngineState.RUNNING:
             await self.repo.update_config(engine_state=EngineState.STOPPED)
+        await self._drain_inflight_tasks()
         self._active_mode = target_mode
         if target_mode == ExecutionMode.LIVE:
             await self.live_broker.initialize(cfg.whitelist_symbols)
@@ -777,4 +779,7 @@ class TradingOrchestrator:
                 raise
             except Exception as exc:
                 logger.exception("Maintenance loop error: %s", exc)
-            await asyncio.sleep(10.0)
+            try:
+                await asyncio.wait_for(self._stop_bg.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                pass

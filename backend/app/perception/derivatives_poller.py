@@ -33,6 +33,9 @@ class DerivativesPoller:
         self.proxy_url: str | None = None
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._active_requests = 0
+        self._idle_event = asyncio.Event()
+        self._idle_event.set()
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -71,12 +74,9 @@ class DerivativesPoller:
     async def stop(self) -> None:
         self._stop_event.set()
         if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+            await self._task
             self._task = None
+        await self._idle_event.wait()
         if self._client is not None and not self._injected_client:
             client = self._client
             self._client = None
@@ -98,8 +98,16 @@ class DerivativesPoller:
             return
         client = self._get_client()
         for sym in self.cache.symbols:
+            if self._stop_event.is_set():
+                break
             await self._poll_symbol(client, sym)
-            await asyncio.sleep(0.25)
+            if self._stop_event.is_set():
+                break
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=0.25)
+                break
+            except asyncio.TimeoutError:
+                continue
 
     async def _poll_symbol(self, client: Any, symbol: str) -> None:
         q = self.cache.quotes.get(symbol)
@@ -149,6 +157,8 @@ class DerivativesPoller:
         q = self.cache.quotes.get(symbol.upper())
         if q is None:
             return
+        self._active_requests += 1
+        self._idle_event.clear()
         try:
             client = self._get_client()
             data = await client.fapiPublicGetDepth({"symbol": symbol.upper(), "limit": 20})
@@ -165,3 +175,7 @@ class DerivativesPoller:
                 q.derivatives.top_ask_wall = max(asks, key=lambda x: x[0] * x[1])[0]
         except Exception as exc:
             logger.debug("Depth fetch failed for %s: %s", symbol, exc)
+        finally:
+            self._active_requests = max(0, self._active_requests - 1)
+            if self._active_requests == 0:
+                self._idle_event.set()

@@ -174,7 +174,13 @@ def run_server(
                 "端口 %d 已被占用，已自动递增切换至可用端口 %d", start_port, actual_port
             )
         logger.info("trade-agent 启动监听: http://%s:%d (workers=1)", host, actual_port)
-        config = uvicorn.Config(app, host=host, port=actual_port, workers=1)
+        config = uvicorn.Config(
+            app,
+            host=host,
+            port=actual_port,
+            workers=1,
+            timeout_graceful_shutdown=None,
+        )
         server = uvicorn.Server(config)
         server.run(sockets=[sock])
     finally:

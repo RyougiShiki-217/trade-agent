@@ -6,37 +6,19 @@ DATA_DIR="${TRADE_AGENT_DATA_DIR:-$ROOT_DIR/data}"
 PID_FILE="$DATA_DIR/.server.pid"
 PORT_FILE="$DATA_DIR/.active_port"
 
-DOCKER_MODE=0
-FORCE_MODE=0
 for arg in "$@"; do
   case "$arg" in
-    --docker)
-      DOCKER_MODE=1
-      ;;
-    -f|--force)
-      FORCE_MODE=1
-      ;;
     -h|--help)
-      echo "用法: ./stop.sh [--docker] [-f|--force]"
-      echo "  默认: 优雅停止本地 trade-agent 进程（保留交易所端已有持仓与止损单）"
-      echo "  --docker: 执行 docker compose down 停止容器"
-      echo "  -f/--force: 缩短等待超时至 2 秒后强制结束"
+      echo "用法: ./stop.sh"
+      echo "  优雅停止后台 trade-agent 守护进程：阻塞等待所有未结束的 AI 推理与网络请求完成后再退出（不会强制 kill）"
       exit 0
       ;;
     *)
-      echo "未知参数: $arg (支持 --docker / -f / --force)" >&2
+      echo "未知参数: $arg (停止时强制阻塞等待所有在途任务结束，不支持强制强杀)" >&2
       exit 1
       ;;
   esac
 done
-
-if [[ "$DOCKER_MODE" -eq 1 ]]; then
-  cd "$ROOT_DIR"
-  docker compose down
-  rm -f "$PID_FILE" "$PORT_FILE"
-  echo "trade-agent Docker 容器已停止"
-  exit 0
-fi
 
 # Collect unique matching local PIDs
 declare -A SEEN_PIDS=()
@@ -95,35 +77,19 @@ while read -r pid; do
 done < <(pgrep -f 'python.*-m app\.main|uvicorn.*app\.main:app' 2>/dev/null || true)
 
 if [[ "${#PIDS[@]}" -eq 0 ]]; then
-  # Fallback: check if Docker container named trade-agent is running
-  if command -v docker >/dev/null 2>&1; then
-    cid="$(docker ps -q -f "name=^trade-agent$" 2>/dev/null || true)"
-    if [[ -n "$cid" ]]; then
-      cd "$ROOT_DIR"
-      docker compose down
-      rm -f "$PID_FILE" "$PORT_FILE"
-      echo "trade-agent Docker 容器已停止"
-      exit 0
-    fi
-  fi
   rm -f "$PID_FILE" "$PORT_FILE"
   echo "trade-agent 当前未在运行（已清理残留状态文件）"
   exit 0
 fi
 
-# Send SIGTERM for graceful FastAPI lifespan & SQLite WAL shutdown
+# Send SIGTERM and block indefinitely until all in-flight AI/network tasks drain and exit cleanly
 for pid in "${PIDS[@]}"; do
   kill -TERM "$pid" 2>/dev/null || true
 done
 
-if [[ "$FORCE_MODE" -eq 1 ]]; then
-  MAX_STEPS=10   # 2s (10 * 0.2s)
-else
-  MAX_STEPS=75   # 15s (75 * 0.2s)
-fi
-
 ALIVE=("${PIDS[@]}")
-for ((i = 0; i < MAX_STEPS; i++)); do
+WAIT_TICKS=0
+while true; do
   NEXT_ALIVE=()
   for pid in "${ALIVE[@]}"; do
     if is_alive "$pid"; then
@@ -134,16 +100,13 @@ for ((i = 0; i < MAX_STEPS; i++)); do
   if [[ "${#ALIVE[@]}" -eq 0 ]]; then
     break
   fi
+  WAIT_TICKS=$((WAIT_TICKS + 1))
+  if ((WAIT_TICKS % 25 == 0)); then
+    ELAPSED_SEC=$((WAIT_TICKS / 5))
+    echo "正在等待未结束的 AI 推理 / 网络请求执行完毕后再停止... (已等待 ${ELAPSED_SEC}s, PID: ${ALIVE[*]})"
+  fi
   sleep 0.2
 done
-
-if [[ "${#ALIVE[@]}" -gt 0 ]]; then
-  echo "优雅停止超时，正在强制结束 PID: ${ALIVE[*]}"
-  for pid in "${ALIVE[@]}"; do
-    kill -KILL "$pid" 2>/dev/null || true
-  done
-  sleep 0.2
-fi
 
 rm -f "$PID_FILE" "$PORT_FILE"
 echo "trade-agent 已停止 (PID: ${PIDS[*]})"

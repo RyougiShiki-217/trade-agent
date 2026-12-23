@@ -11,33 +11,17 @@
 - **三层记忆与五级事件唤醒**：活跃交易剧本（`ActiveTradeThesis`）、价格埋伏闹钟（`PriceWatchAlert`）、平仓复盘日记（`TradeReflection` 含 MAE/MFE 与 R 倍数）；自适应心跳（持仓 `15m` / 空仓 `1H`）与 `Single-Flight` 并发锁。
 - **轻量 Web 管理后台**：密码登录（Argon2 + HttpOnly JWT Cookie）、Fernet 静态加密 API 密钥、实时日志流、2 步确认紧急全平 Kill Switch。
 
-## 快速启动（Docker 推荐）
+## 快速启动（仅支持守护进程模式）
 
 ```bash
-# 无需预先配置管理员密码或 .env，首次访问 WebUI 时直接在页面设置
-./start.sh --docker
-# 或手动指定宿主机端口：TRADE_AGENT_HOST_PORT=8005 docker compose up -d --build
-```
-
-默认从 `127.0.0.1:8000` 开始尝试绑定；若端口被占用，`./start.sh --docker` 会自动向后递增（`8001 -> 8002 ...`）并打印最终访问地址。生产环境建议前置 **Caddy / Nginx** 配置 HTTPS 反向代理。
-
-## 本地直接运行
-
-```bash
-# 推荐：一键启动（若缺少前端 dist 会自动构建，8000 被占用自动递增至可用端口）
+# 一键后台守护启动（无需预先配置管理员密码或 .env，缺少前端 dist 会自动构建，8000 被占用自动递增，日志写入 data/server.log）
 ./start.sh
 
-# 后台守护模式启动 & 优雅停止
-./start.sh -d
-./stop.sh            # 优雅停止（保留交易所端已有持仓与止损单；支持 --docker / -f）
-
-# 或手动启动（保持单进程 workers=1，同样支持端口被占用自动递增）
-cd frontend && bun install && bun run build && cd ..
-cd backend
-TRADE_AGENT_DATA_DIR=../data python3 -m app.main --host 0.0.0.0 --port 8000
+# 优雅停止（强制阻塞等待所有未结束的 AI 推理、复盘与网络请求完成后再退出，不会强杀；保留交易所端已有持仓与止损单）
+./stop.sh
 ```
 
-首次部署启动后，打开浏览器访问 Web 控制台即可直接设置管理员密码（Argon2id 哈希加密存储于本地 SQLite，初始化完成后不可重复覆盖）。
+默认从 `0.0.0.0:8000` 开始尝试绑定；若端口被占用，会自动向后递增（`8001 -> 8002 ...`）并打印最终访问地址。生产环境建议前置 **Caddy / Nginx** 配置 HTTPS 反向代理。首次部署启动后，打开浏览器访问 Web 控制台即可直接设置管理员密码（Argon2id 哈希加密存储于本地 SQLite，初始化完成后不可重复覆盖）。
 
 ## 免 API Key 模式：使用本地 Antigravity CLI (`agy`)
 
@@ -49,7 +33,6 @@ TRADE_AGENT_DATA_DIR=../data python3 -m app.main --host 0.0.0.0 --port 8000
    - 主操盘手推荐模型：`gemini-4-carbon-high` 或 `gemini-4-neon-high`（也可填 `default` 沿用 CLI 默认）
    - 辅助轻量脑推荐模型：`gemini-helium-medium` 或 `gemini-4-hydrogen-low`
    - 可直接点击 **「测试连通性」** 验证 `agy` 无头 JSON 输出是否正常。
-   - 若在 Docker 内使用 `agy_cli`，请取消 `docker-compose.yml` 中 `~/.gemini` 与 `agy` 二进制挂载行的注释。
 
 ## 运行自动化测试
 

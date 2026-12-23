@@ -622,3 +622,132 @@ def test_single_instance_flock_blocks_dual_start(tmp_path: Path) -> None:
     finally:
         fcntl.flock(lock2.fileno(), fcntl.LOCK_UN)
         lock2.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_blocks_until_inflight_ai_and_network_tasks_finish(tmp_path: Path) -> None:
+    from app.domain.enums import TriggerType
+    from app.domain.models import MacroHazardState
+
+    db = Database(tmp_path / "drain.db")
+    await db.connect()
+    try:
+        repo = Repository(db)
+        box = SecretBox(data_dir=tmp_path)
+        orch = TradingOrchestrator(db, box, offline=False)
+
+        # Track completion and ensure NO CancelledError is ever raised
+        completed: list[str] = []
+        cancelled: list[str] = []
+        started = {
+            "decision": asyncio.Event(),
+            "news": asyncio.Event(),
+            "deriv": asyncio.Event(),
+            "reflect": asyncio.Event(),
+            "depth": asyncio.Event(),
+        }
+
+        async def slow_decision(_event: Any) -> dict[str, Any]:
+            started["decision"].set()
+            try:
+                await asyncio.sleep(0.25)
+                completed.append("decision")
+                return {"ok": True}
+            except asyncio.CancelledError:
+                cancelled.append("decision")
+                raise
+
+        async def slow_news(_headlines: list[str]) -> MacroHazardState:
+            started["news"].set()
+            try:
+                await asyncio.sleep(0.28)
+                completed.append("news")
+                return MacroHazardState(summary="done")
+            except asyncio.CancelledError:
+                cancelled.append("news")
+                raise
+
+        async def slow_poll_once() -> None:
+            started["deriv"].set()
+            try:
+                await asyncio.sleep(0.26)
+                completed.append("deriv")
+            except asyncio.CancelledError:
+                cancelled.append("deriv")
+                raise
+
+        async def slow_reflect(_pos: Any) -> Any:
+            started["reflect"].set()
+            try:
+                await asyncio.sleep(0.30)
+                completed.append("reflect")
+                return None
+            except asyncio.CancelledError:
+                cancelled.append("reflect")
+                raise
+
+        class SlowDepthClient:
+            async def fapiPublicGetDepth(self, _params: dict[str, Any]) -> dict[str, Any]:
+                started["depth"].set()
+                try:
+                    await asyncio.sleep(0.24)
+                    completed.append("depth")
+                    return {"bids": [["100", "1"]], "asks": [["101", "1"]]}
+                except asyncio.CancelledError:
+                    cancelled.append("depth")
+                    raise
+
+            async def close(self) -> None:
+                pass
+
+        orch.trader_agent.run_decision_cycle = slow_decision  # type: ignore[method-assign]
+        orch.news_worker.summarize_fn = slow_news
+        orch.news_worker._fetch_fear_greed = lambda: asyncio.sleep(0, result=(50, "Neutral"))  # type: ignore[method-assign]
+        orch.news_worker._fetch_filtered_headlines = lambda: asyncio.sleep(0, result=["BTC ETF news"])  # type: ignore[method-assign]
+        orch.deriv_poller._client = SlowDepthClient()
+        orch.deriv_poller._injected_client = True
+        orch.deriv_poller.poll_once = slow_poll_once  # type: ignore[method-assign]
+        orch.reflection_worker.reflect_closed_position = slow_reflect  # type: ignore[method-assign]
+
+        # Start workers directly (avoid real Binance WS network)
+        await repo.update_config(engine_state=EngineState.RUNNING)
+        orch.scheduler.start()
+        await orch.news_worker.start()
+        await orch.deriv_poller.start()
+        orch.scheduler.enqueue(TriggerType.MANUAL_WAKE, "slow AI decision")
+        depth_task = asyncio.create_task(orch.deriv_poller.fetch_orderbook_imbalance("BTCUSDT"))
+        orch._spawn_reflection(type("DummyPos", (), {"id": "p-drain-1"})())
+
+        # Wait until EVERY task is actively in flight
+        await asyncio.wait_for(
+            asyncio.gather(*(ev.wait() for ev in started.values())), timeout=3.0
+        )
+
+        # Call shutdown() — MUST block until all 5 in-flight tasks finish cleanly
+        await orch.shutdown()
+        await depth_task
+
+        assert cancelled == []
+        assert set(completed) == {"decision", "news", "deriv", "reflect", "depth"}
+
+        # Also test WebUI stop_engine() blocks for an active AI decision + reflection
+        completed.clear()
+        cancelled.clear()
+        started["decision"].clear()
+        started["reflect"].clear()
+        await repo.update_config(engine_state=EngineState.RUNNING)
+        orch.scheduler._stop_event.clear()
+        orch.scheduler.start()
+        orch.scheduler.enqueue(TriggerType.MANUAL_WAKE, "slow AI decision 2")
+        orch._spawn_reflection(type("DummyPos", (), {"id": "p-drain-2"})())
+        await asyncio.wait_for(
+            asyncio.gather(started["decision"].wait(), started["reflect"].wait()), timeout=3.0
+        )
+
+        res = await orch.stop_engine()
+        assert res["state"] == EngineState.STOPPED.value
+        assert cancelled == []
+        assert "decision" in completed and "reflect" in completed
+        await orch.scheduler.stop()
+    finally:
+        await db.close()

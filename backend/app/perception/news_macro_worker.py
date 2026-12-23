@@ -85,11 +85,7 @@ class NewsMacroWorker:
     async def stop(self) -> None:
         self._stop_event.set()
         if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+            await self._task
             self._task = None
 
     async def _loop(self) -> None:
@@ -113,6 +109,8 @@ class NewsMacroWorker:
         due_active_recon = (self._last_recon_mono == 0.0) or (
             time.monotonic() - self._last_recon_mono >= self.active_recon_interval_sec
         )
+        if self._stop_event.is_set():
+            return self.state
         if self.summarize_fn is not None and (bool(headlines) or due_active_recon):
             try:
                 new_state = await self.summarize_fn(headlines)
@@ -173,6 +171,8 @@ class NewsMacroWorker:
         fresh: list[str] = []
         async with httpx.AsyncClient(timeout=10.0) as client:
             for url in self.rss_feeds:
+                if self._stop_event.is_set():
+                    break
                 try:
                     r = await client.get(url)
                     if r.status_code != 200:

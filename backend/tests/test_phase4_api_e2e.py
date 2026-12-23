@@ -268,8 +268,9 @@ def test_start_daemon_and_stop_script(tmp_path: Path) -> None:
     port_file = tmp_path / ".active_port"
 
     try:
+        # Default invocation WITHOUT -d must launch as background daemon
         r_start = subprocess.run(
-            [str(start_sh), "-d", "--host", "127.0.0.1", "--port", str(free_port)],
+            [str(start_sh), "--host", "127.0.0.1", "--port", str(free_port)],
             cwd=str(root_dir),
             env=env,
             capture_output=True,
@@ -292,6 +293,17 @@ def test_start_daemon_and_stop_script(tmp_path: Path) -> None:
             except Exception:
                 time.sleep(0.1)
         assert healthy
+
+        # Force-kill flag (-f) must be rejected because stop blocks for in-flight tasks
+        r_bad_flag = subprocess.run(
+            [str(stop_sh), "-f"],
+            cwd=str(root_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert r_bad_flag.returncode != 0
 
         r_stop = subprocess.run(
             [str(stop_sh)],
@@ -327,7 +339,7 @@ def test_start_daemon_and_stop_script(tmp_path: Path) -> None:
         assert "未在运行" in r_stop2.stdout
     finally:
         if pid_file.exists():
-            subprocess.run([str(stop_sh), "-f"], cwd=str(root_dir), env=env, check=False)
+            subprocess.run([str(stop_sh)], cwd=str(root_dir), env=env, check=False)
 
 
 @pytest.mark.asyncio

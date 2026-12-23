@@ -516,7 +516,6 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
         "agy_cli_detected": bool(resolved_agy),
         "agy_cli_path": resolved_agy,
         "agy_auth_ready": agy_auth_ready,
-        "running_in_docker": Path("/.dockerenv").exists(),
         "llm_config": {
             "chief": {
                 "provider": chief.provider,
@@ -566,7 +565,6 @@ async def agy_status(
         "detected": bool(resolved),
         "path": resolved,
         "auth_ready": auth_ready,
-        "running_in_docker": Path("/.dockerenv").exists(),
         "models": models,
     }
 

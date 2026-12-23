@@ -779,9 +779,9 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 │       ├── api/                      # Axios / WS 客户端
 │       ├── pages/                    # 5 个核心管理视图
 │       └── components/               # KPI 卡片、状态灯、日志时间线等轻量组件
-├── data/                             # 运行时挂载目录 (trade_agent.db, 日志文件，加入 .gitignore)
-├── Dockerfile                        # 多阶段构建：Node 编译静态前端 -> Python 轻量运行镜像
-└── docker-compose.yml                # 单容器一键部署配置
+├── data/                             # 运行时数据目录 (trade_agent.db, 日志文件，加入 .gitignore)
+├── start.sh                          # 后台守护进程一键启动脚本（仅守护模式，端口自动递增）
+└── stop.sh                           # 阻塞优雅停止脚本（等待全部在途 AI / 网络任务完成再退出）
 ```
 
 ### 10.2 2核4G 云服务器部署运维清单
@@ -799,5 +799,5 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 | **Phase 1：骨架、数据库与硬风控内核** | 项目工程初始化、SQLite WAL 建表、配置加解密、`RiskEngine` (Rule 0 ~ Rule 6) 完整实现 | `pytest` 100% 覆盖：本金复利/单利公式、以损定量、强平安全垫、反马丁拒绝、禁止移远止损、双重回撤熔断 |
 | **Phase 2：感知引擎与 `PaperBroker` 模拟撮合** | Binance WS 多流订阅与重连补全、衍生品轮询、多周期指标与压缩快照、`PaperBroker` 真实盘面撮合 | 实时打印 `BTC/ETH/SOL` 压缩快照（核验 Token `< 2,500`）；模拟市价/限价挂单、分批止盈、止损触发与资金费率结算精确无误 |
 | **Phase 3：认知大脑、唤醒调度与复盘闭环** | `LLMRouter`、`Chief Trader` 推理、5 级唤醒队列与 Single-Flight 锁、价格闹钟、异步宏观避险与平仓复盘日记 | `PAPER` 模式下完整自主跑通“唤醒 -> 思考 -> 风控 -> 模拟下单 -> 推保本损 -> 平仓 -> 自动复盘入库”闭环 |
-| **Phase 4：轻量级 Web 管理后台与打包部署** | FastAPI 全量接口与 JWT 鉴权、WebSocket 实时流、React 5 个管理视图、`Dockerfile` 与 `docker-compose.yml` | 浏览器可安全登录配置模型与本金、实时围观净值与内心独白、验证 Kill Switch 与暂停/恢复指令，内存占用 `< 350 MB` |
+| **Phase 4：轻量级 Web 管理后台与部署脚本** | FastAPI 全量接口与 JWT 鉴权、WebSocket 实时流、React 5 个管理视图、`start.sh` / `stop.sh` 一键启停守护脚本 | 浏览器可安全登录配置模型与本金、实时围观净值与内心独白、验证 Kill Switch 与暂停/恢复指令，内存占用 `< 350 MB` |
 | **Phase 5：`BinanceLiveBroker` 实盘接入与容灾对账** | 币安实盘原子 Bracket 执行、`ta_` 幂等标识、`MARK_PRICE` 条件单、`StateReconciler` 60s 对账与手工平仓感知 | 使用极小资金实测：开仓挂止损、止损挂载失败回滚演练、改止损（先挂后撤）、重启恢复接管与手工平仓自动对账 |

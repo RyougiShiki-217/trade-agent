@@ -65,13 +65,11 @@ export function SettingsTab({
     detected: boolean;
     path: string | null;
     auth_ready: boolean;
-    running_in_docker: boolean;
     models: { id: string; label: string }[];
   }>({
     detected: Boolean(config.agy_cli_detected),
     path: config.agy_cli_path || null,
     auth_ready: Boolean(config.agy_auth_ready),
-    running_in_docker: Boolean(config.running_in_docker),
     models: [],
   });
 
@@ -457,10 +455,6 @@ export function SettingsTab({
               <span className="badge badge-green">
                 已检测到本机 agy: {agyStatus.path}
                 {agyStatus.auth_ready ? " (已登录)" : " (请先在终端执行 agy login)"}
-              </span>
-            ) : agyStatus.running_in_docker ? (
-              <span className="badge badge-red">
-                当前运行在 Docker 容器内，未挂载宿主机 agy（请改用宿主机 ./start.sh 启动）
               </span>
             ) : (
               <span className="badge badge-amber">

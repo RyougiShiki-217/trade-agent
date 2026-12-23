@@ -61,15 +61,18 @@ class WakeupScheduler:
         self._stop_event.clear()
         self._worker_task = asyncio.create_task(self._worker_loop(), name="wakeup-scheduler")
 
+    async def wait_current_in_flight(self) -> None:
+        """Clear unstarted events and block until any currently executing decision completes."""
+        self._pending.clear()
+        async with self._lock:
+            pass
+
     async def stop(self) -> None:
         self._stop_event.set()
+        self._pending.clear()
         self._wakeup_signal.set()
         if self._worker_task is not None:
-            self._worker_task.cancel()
-            try:
-                await self._worker_task
-            except asyncio.CancelledError:
-                pass
+            await self._worker_task
             self._worker_task = None
 
     def enqueue(
@@ -168,9 +171,16 @@ class WakeupScheduler:
         while not self._stop_event.is_set():
             if not self._pending:
                 self._wakeup_signal.clear()
+                if self._stop_event.is_set():
+                    break
                 await self._wakeup_signal.wait()
                 continue
-            # Brief 2s coalesce window on ORDER_FILL_OR_CLOSE
+            # Brief 0.5s coalesce window on ORDER_FILL_OR_CLOSE
             if self._pending[0].trigger_type == TriggerType.ORDER_FILL_OR_CLOSE:
-                await asyncio.sleep(0.5)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+                if self._stop_event.is_set():
+                    break
             await self.process_next_now()

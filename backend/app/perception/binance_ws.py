@@ -209,6 +209,7 @@ class BinanceWebSocketHub:
         self.proxy_url = normalize_proxy_url(proxy_url) if proxy_url else None
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._ws: Any | None = None
         self.connected = False
         self._initial_backfill_done = False
 
@@ -247,7 +248,11 @@ class BinanceWebSocketHub:
         backfilled_any = False
         try:
             for sym in self.cache.symbols:
+                if self._stop_event.is_set():
+                    break
                 for iv in INTERVALS:
+                    if self._stop_event.is_set():
+                        break
                     try:
                         raw = await client.fapiPublicGetKlines(
                             {"symbol": sym, "interval": iv, "limit": limit}
@@ -288,12 +293,14 @@ class BinanceWebSocketHub:
     async def stop(self) -> None:
         self._stop_event.set()
         self.connected = False
-        if self._task is not None:
-            self._task.cancel()
+        ws = self._ws
+        if ws is not None:
             try:
-                await self._task
-            except asyncio.CancelledError:
+                await ws.close()
+            except Exception:
                 pass
+        if self._task is not None:
+            await self._task
             self._task = None
 
     async def _run_loop(self) -> None:
@@ -304,6 +311,8 @@ class BinanceWebSocketHub:
                     self._initial_backfill_done = False
                 else:
                     await self.backfill_klines()
+                if self._stop_event.is_set():
+                    break
                 url = self.build_stream_url()
                 logger.info("Connecting Binance WS (%d symbols)...", len(self.cache.symbols))
                 ws_proxy = format_ws_proxy_url(resolve_binance_proxy(self.proxy_url))
@@ -313,19 +322,29 @@ class BinanceWebSocketHub:
                     ping_interval=20,
                     ping_timeout=15,
                 ) as ws:
+                    self._ws = ws
                     self.connected = True
                     backoff = 1.0
                     logger.info("Binance WS connected.")
-                    while not self._stop_event.is_set():
-                        raw = await asyncio.wait_for(ws.recv(), timeout=20.0)
-                        msg = json.loads(raw)
-                        await self._handle_message(msg)
+                    try:
+                        while not self._stop_event.is_set():
+                            raw = await asyncio.wait_for(ws.recv(), timeout=20.0)
+                            msg = json.loads(raw)
+                            await self._handle_message(msg)
+                    finally:
+                        self._ws = None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.connected = False
+                if self._stop_event.is_set():
+                    break
                 logger.warning("Binance WS disconnected: %s; retrying in %.1fs", exc, backoff)
-                await asyncio.sleep(backoff)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
+                    break
+                except asyncio.TimeoutError:
+                    pass
                 backoff = min(30.0, backoff * 2.0)
 
     async def _handle_message(self, msg: dict) -> None:
