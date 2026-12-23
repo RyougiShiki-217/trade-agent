@@ -449,9 +449,12 @@ class IBroker(Protocol):
 
 ### 7.3 `BinanceLiveBroker`（币安实盘执行引擎）
 
+- **轻量单模块 CCXT 接入**：统一通过 `backend/app/execution/ccxt_utils.py` 按需导入 `from ccxt.async_support.binanceusdm import binanceusdm`（严禁顶层 `import ccxt`，避免加载 100+ 交易所定义导致 ~80 MB RSS 额外常驻内存）；覆盖 `BinanceLiveBroker`、`BinanceWebSocketHub.backfill_klines` 与 `DerivativesPoller`。
+- **双环境支持（仅保留 `MAINNET` 与 `DEMO`，移除旧版 `TESTNET`）**：`MAINNET` 连接 `fapi.binance.com`；`DEMO` 通过 `enable_demo_trading(True)` 连接币安统一模拟交易 `demo-fapi.binance.com`（`https://demo.binance.com`），同时保留主网 `fapiData` 用于衍生品情绪数据轮询（旧库若残留 `'TESTNET'` 在读取时安全映射为 `DEMO`）。
+- **专用 CCXT / 币安代理**：支持通过 WebUI 配置加密存储的 `proxy_url_enc`（或环境变量 `BINANCE_PROXY` 回退），兼容 HTTP / HTTPS `CONNECT` / SOCKS4 / SOCKS5（含 `socks5h` 远端 DNS 与 `aiohttp_trust_env=False` 防止系统代理泄漏），且**严格仅作用于 CCXT 与币安行情 WebSocket**，不接管 `LLMRouter` 或 `NewsMacroWorker`。
 - **启动安全初始化**：自动对白名单每个币种调用 `set_margin_mode(ISOLATED)` 与 `set_position_mode(One-Way / dualSidePosition=false)`；若检测到账户存在非本系统挂单或异常全仓持仓，阻断进入 `RUNNING` 并在后台告警。
 - **订单幂等与归属标识**：所有由本系统发出的订单均携带前缀 **`ta_<short_uuid>`** 的 `newClientOrderId`，避免误删或误管用户在币安 App 上手工操作的其他订单。
-- **条件单类型**：统一使用 `STOP_MARKET` 与 `TAKE_PROFIT_MARKET`，强制设置 `workingType = "MARK_PRICE"`（防现货/合约盘口瞬时插针误扫损）及 `reduceOnly = True`（绝不允许止盈止损单意外反向开仓）。
+- **条件单类型与 CCXT v4 `algoOrder` 路由**：统一使用 `STOP_MARKET` 与 `TAKE_PROFIT_MARKET`，强制设置 `workingType = "MARK_PRICE"`（防现货/合约盘口瞬时插针误扫损）及 `reduceOnly = True`（绝不允许止盈止损单意外反向开仓）；通过 CCXT v4 的 `algoOrder` 端点（`trigger=True`）执行挂单、查询（`openAlgoOrders`）与撤单。
 - **精度严格量化**：从币安 `exchangeInfo` 加载各币种 `tickSize`、`stepSize`、`minQty`、`minNotional`，使用 Python `Decimal` 精确计算与截断（严禁浮点数直接传给交易所接口）。
 - **先挂新单再撤旧单**（针对 `update_tpsl`）：修改止损价时，先成功提交新 `STOP_MARKET` 单，确认受理后再撤销旧止损单，杜绝修改窗口期内仓位短时裸奔；若交易所返回 `reduceOnly` 额度冲突报错，则执行原子替换并捕获异常回滚。
 
@@ -492,6 +495,10 @@ CREATE TABLE IF NOT EXISTS system_config (
     -- 交易所加密密钥 (Fernet 加密)
     binance_api_key_enc TEXT,
     binance_api_secret_enc TEXT,
+    -- 币安接口环境: 'MAINNET' | 'DEMO'
+    binance_env TEXT NOT NULL DEFAULT 'MAINNET',
+    -- CCXT / 币安专用代理地址 (Fernet 加密)
+    proxy_url_enc TEXT,
     -- 管理员登录密码哈希 (argon2 / bcrypt)
     admin_password_hash TEXT NOT NULL,
     cooldown_until TEXT,
@@ -670,7 +677,7 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 
 由于服务运行在个人公网云服务器上并可能托管币安实盘 API Key，安全基线如下：
 1. **后台认证**：无需在 `.env` 配置明文初始密码；首次部署时 `system_config.admin_password_hash` 为空字符串，前端通过 `GET /api/auth/status` 识别后弹出初始化页面，提交至原子一次性接口 `POST /api/auth/setup`（`WHERE admin_password_hash = ''` 并发防重放）完成 `argon2id` 哈希落库并签发短期 `HttpOnly + SameSite=Strict` JWT 会话 Cookie；登录接口实施 IP 级速率限制（`5次/分钟`，连续失败指数锁定）。
-2. **静态加密存储**：首次启动自动通过环境变量 `MASTER_ENCRYPTION_KEY` 初始化 `cryptography.fernet` 加密器，币安 `API Key / Secret` 与大模型 `API Keys` 入库前全部加密，前端回显一律脱敏（仅展示 `sk-...a1b2`）。
+2. **静态加密存储**：首次启动自动通过环境变量 `MASTER_ENCRYPTION_KEY` 初始化 `cryptography.fernet` 加密器，币安 `API Key / Secret`、大模型 `API Keys` 与 CCXT / 币安代理地址 `proxy_url_enc` 入库前全部加密，前端回显一律脱敏（API Key 展示 `sk-...a1b2`，带认证的代理地址通过 `mask_proxy_url` 隐藏密码）。
 3. **币安 API 权限最小化**：严格要求用户创建 API Key 时 **仅开启“合约交易”与“读取”权限，绝对禁止开启“提现”权限**，并在币安后台绑定该 2核4G 服务器的公网固定 IP 白名单。
 4. **HTTPS 反向代理**：生产部署建议前置轻量 Caddy / Nginx 终结 TLS（仅开放 443 端口，不对公网裸露 uvicorn 8000 端口）。
 
@@ -696,7 +703,10 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 | `POST` | `/api/control/kill-switch` | **紧急全平**：撤销全部挂单 + 市价全平所有持仓 + 停机（需前端二次确认参数） |
 | `POST` | `/api/control/reset-breaker` | 手动解除回撤熔断锁定 |
 | `POST` | `/api/control/manual-wake` | 手动立即唤醒 AI 执行一次盘面巡检与决策 |
-| `GET / PUT` | `/api/config` | 读取（脱敏）与热更新本金配额、复利/单利模式、白名单币种、风控参数、模型路由与 API Keys |
+| `GET / PUT` | `/api/config` | 读取（脱敏）与热更新本金配额、复利/单利模式、白名单币种、风控参数、模型路由、API Keys、币安环境（`MAINNET`/`DEMO`）与 CCXT 专用代理（`proxy_url` / `clear_proxy`） |
+| `GET` | `/api/config/agy-status` | 探测本机 `agy` CLI 可执行文件、登录态与可用模型列表 |
+| `POST` | `/api/config/test-llm` | 一键测试指定角色（Chief / Helper）大模型连通性与结构化 JSON 输出 |
+| `POST` | `/api/config/test-binance` | 一键测试币安 `MAINNET`/`DEMO` 与 CCXT 代理连通性（可选校验 Key 鉴权与 USDT 可用余额） |
 | `POST` | `/api/config/switch-mode` | 在 `PAPER` 与 `LIVE` 之间切换（强制要求无未处理异常并重新执行启动对账） |
 | `POST` | `/api/paper/reset` | 模拟盘一键重置虚拟本金与账本 |
 | `WS` | `/ws/stream` | 实时向前端推送：引擎状态、实时持仓浮盈亏、最新日志条目、风控告警（带 JWT 鉴权） |
@@ -708,7 +718,7 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 2. **持仓、挂单与剧本**：实时持仓表格（方向、杠杆、均价、标记价、当前止损、强平价、剩余风险 `R`、浮盈亏）；展开可查看 AI 撰写的**交易剧本与最新复核笔记**；下方展示未成交限价埋伏单及 AI 自设的价格唤醒闹钟。
 3. **AI 思考与风控审计日志流**：通过 WebSocket 实时滚动的时间线，直观展示每次唤醒的触发原因、耗时、Token 成本、`market_assessment`、`inner_monologue`（内心独白），以及每个动作在风控网关的徽章状态（`APPROVED` / `CLAMPED` / `REJECTED` 及具体拦截公式结果）。
 4. **历史战绩与复盘账本**：历史交易明细（胜率、盈亏比、平均 R 倍数、累计手续费与资金费率、最大回撤、MAE/MFE），与 AI 自动撰写的复盘经验卡片。
-5. **系统参数配置**：本金配额与复利/单利切换、交易模式（`PAPER` / `LIVE`）切换、主流币白名单勾选、硬风控滑块/数字表单、主脑/辅助脑模型路由与 API Key 安全录入、修改登录密码。
+5. **系统参数配置**：本金配额与复利/单利切换、交易模式（`PAPER` / `LIVE`）与币安环境（`MAINNET` / `DEMO`）切换、主流币白名单配置、硬风控数字表单、主脑/辅助脑模型路由与 API Key 安全录入、CCXT / 币安专用代理配置（HTTP / HTTPS / SOCKS5）、一键连通性测试（LLM / 币安）、修改登录密码。
 
 ---
 
@@ -721,7 +731,7 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 ├── docs/
 │   └── ARCHITECTURE.md               # 本文档
 ├── backend/
-│   ├── pyproject.toml                # 依赖管理 (fastapi, uvicorn, httpx, websockets, pydantic, cryptography, aiosqlite, numpy)
+│   ├── pyproject.toml                # 依赖管理 (fastapi, uvicorn, httpx, websockets, pydantic, cryptography, aiosqlite, numpy, ccxt, aiohttp-socks, socksio)
 │   ├── app/
 │   │   ├── main.py                   # FastAPI 入口、生命周期管理与静态前端托管
 │   │   ├── config.py                 # 环境变量与 Fernet 加解密工具
@@ -750,7 +760,8 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 │   │   ├── execution/
 │   │   │   ├── broker.py             # IBroker 抽象接口
 │   │   │   ├── paper_broker.py       # 真实盘面本地模拟撮合引擎
-│   │   │   ├── binance_live_broker.py# Binance 实盘原子 Bracket 执行引擎
+│   │   │   ├── binance_live_broker.py# Binance 实盘原子 Bracket 执行引擎（CCXT binanceusdm + algoOrder）
+│   │   │   ├── ccxt_utils.py         # 单模块按需导入 ccxt.async_support.binanceusdm 工厂与工具
 │   │   │   └── reconciler.py         # 启动及 60s 周期状态对账容灾
 │   │   └── api/
 │   │       ├── auth.py               # JWT + Argon2 + 登录限速

@@ -7,8 +7,8 @@
 ## 1. 项目定位与权威设计文档
 
 `trade-agent` 是一套个人自用私有部署、面向 **Binance U 本位永续合约（USDT-M）** 的加密货币 AI 自主交易系统：
-- **双模式执行**：`PAPER`（基于币安主网实时盘口与标记价格本地撮合）与 `LIVE`（币安实盘 API）无缝切换。
-- **2核4G 极简单体**：单进程 Python `asyncio` + `FastAPI` + `SQLite (WAL)` + Bun 编译的静态 `React 19` SPA（常驻内存目标 `< 300 MB`，实测启动 RSS 约 `81 MB`）。
+- **双模式执行**：`PAPER`（基于币安主网实时盘口与标记价格本地撮合）与 `LIVE`（经 CCXT 连接币安主网 `MAINNET` 或官方统一模拟交易 `DEMO` `demo-fapi.binance.com`）无缝切换。
+- **2核4G 极简单体**：单进程 Python `asyncio` + `FastAPI` + `SQLite (WAL)` + Bun 编译的静态 `React 19` SPA（常驻内存目标 `< 300 MB`，含单模块 CCXT 实测启动 RSS 约 `147 MB`）。
 - **设计真相源**：风控公式（Rule 0 ~ Rule 6）、生命周期状态机、SQLite 8 表 DDL、AI 动作 JSON Schema 与安全规范均以 `docs/ARCHITECTURE.md` 为准。
 
 ---
@@ -58,8 +58,8 @@ backend/app/
   risk/
     risk_engine.py               # 确定性硬风控引擎（Rule 0 ~ Rule 6，AI 绝对不可绕过）
   perception/
-    binance_ws.py                # MarketDataCache（滚动 deque(maxlen=300)）与 Binance WS 多流订阅/补全
-    derivatives_poller.py        # 5m REST 轮询（资金费率 / OI / 大户多空比）与盘口深度失衡计算
+    binance_ws.py                # MarketDataCache（滚动 deque(maxlen=300)）、Binance WS 多流订阅与 CCXT K 线回补
+    derivatives_poller.py        # 5m CCXT REST 轮询（资金费率 / OI / 大户多空比）与盘口深度失衡计算
     indicators.py                # NumPy 指标（EMA/ATR/RSI/MACD/BB/VWAP/Swing/Volume Profile/CVD 背离）
     context_builder.py           # 多币种压缩快照构造器（目标 < 3,500 tokens）
     news_macro_worker.py         # fail-open 恐贪指数与 RSS 快讯避险摘要后台协程
@@ -73,11 +73,12 @@ backend/app/
   execution/
     broker.py                    # IBroker 抽象协议与 BracketRollbackError
     paper_broker.py              # 真实盘口本地撮合模拟引擎（滑点 / 手续费 / 限价单 / 8h 资金费率）
-    binance_live_broker.py       # 币安实盘引擎（原子 Bracket 下单、先挂后撤、ta_ 前缀隔离）
+    binance_live_broker.py       # 币安实盘引擎（CCXT binanceusdm、原子 Bracket、先挂后撤、ta_ 前缀隔离）
+    ccxt_utils.py                # 单模块按需导入 ccxt.async_support.binanceusdm 工厂、DEMO/代理规范化与符号/错误码辅助
     reconciler.py                # 启动及 60s 双向状态对账（外部平仓结转 / 缺止损自动补挂或平仓）
   api/
     auth.py                      # HttpOnly JWT Cookie 鉴权与 IP 级登录限速（5次/分钟 + 指数锁定）
-    routes.py                    # 全部 REST/WS 接口、配置热更新、POST /api/config/test-llm
+    routes.py                    # 全部 REST/WS 接口、配置热更新、test-llm 与 test-binance 连通测试
     ws_hub.py                    # 前端实时推送广播中心
 
 frontend/
@@ -111,6 +112,7 @@ backend/tests/
    - 严禁弱化或跳过以下约束：开仓强制附带 `stop_loss`、最小止损距离、逐仓强平 `70%` 安全缓冲、以损定量、杠杆上限与保证金上限、反马丁格尔（严禁浮亏加仓）、**严禁扩大止损距离**、双重回撤熔断（单日冷却与总高点全平锁定）。
 
 4. **实盘零裸奔与幂等隔离（`BinanceLiveBroker`）**
+   - **单模块 CCXT 导入铁律**：仅允许在 `ccxt_utils.py` 中使用 `from ccxt.async_support.binanceusdm import binanceusdm`（严禁顶层 `import ccxt`），避免额外占用 ~80 MB RSS。条件单（`STOP_MARKET` / `TAKE_PROFIT_MARKET`）走 CCXT v4 的 `algoOrder`（`trigger=True`）端点。
    - 强制逐仓 `ISOLATED`（兼容币安错误 `-4046`）与单向持仓 `dualSidePosition=false`（兼容 `-4059`）。
    - 所有系统发出的订单 `newClientOrderId` 必须带 **`ta_`** 前缀，绝不误管或误撤用户在币安 App 的手工订单。
    - **原子 Bracket 开仓**：主单成交后挂载 `STOP_MARKET`（`workingType="MARK_PRICE"`、`reduceOnly="true"`），重试失败后**必须立即市价 `reduceOnly` 平仓回滚**并抛出 `BracketRollbackError`。
@@ -122,7 +124,8 @@ backend/tests/
    - 严禁把无头 `agy` 推理的 `cwd` 设为 `/root/trade-agent`，否则交易决策调用会自动加载本 `AGENTS.md` 并扫描项目代码。
 
 6. **密钥安全与 2核4G 资源约束**
-   - 所有交易所与大模型密钥入库前必须经 `SecretBox.encrypt()` 加密，API 响应只返回脱敏值（`mask_secret()`）。
+   - 所有交易所与大模型密钥以及代理地址（`proxy_url_enc`）入库前必须经 `SecretBox.encrypt()` 加密，API 响应只返回脱敏值（`mask_secret()` / `mask_proxy_url()`）。
+   - WebUI 配置的代理与 `BINANCE_PROXY` **严格仅用于 CCXT 与币安行情 WebSocket**，严禁注入 `LLMRouter` 或 `NewsMacroWorker`。
    - 严禁提交或泄露 `data/`、`.env`、`*.db*`、`.master.key`、`.jwt.key`。
    - 保持有界内存窗口（K 线 `deque(maxlen=300)`，`aggTrade` 仅在内存聚合成 CVD 桶，禁止逐笔落盘）。未经用户明确同意，不要引入 PostgreSQL、Redis、Celery 或 Node SSR 等重型常驻服务。
 
