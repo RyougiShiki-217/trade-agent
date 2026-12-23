@@ -8,7 +8,7 @@ from pathlib import Path
 
 import aiosqlite
 
-from app.config import get_admin_initial_password, get_db_path, hash_password
+from app.config import get_db_path
 from app.domain.models import LLMConfig, RiskParams, utc_now_iso
 
 SCHEMA_SQL = """
@@ -220,7 +220,7 @@ class Database:
             return
         now = utc_now_iso()
         today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        password_hash = hash_password(get_admin_initial_password())
+        password_hash = ""
         await self.conn.execute(
             """
             INSERT INTO system_config (

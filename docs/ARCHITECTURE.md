@@ -669,7 +669,7 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 ### 9.1 云端公网部署安全设计
 
 由于服务运行在个人公网云服务器上并可能托管币安实盘 API Key，安全基线如下：
-1. **后台认证**：`admin_password_hash` 采用 `argon2id` 哈希存储；登录后签发短期 `HttpOnly + SameSite=Strict` JWT 会话 Cookie；登录接口实施 IP 级速率限制（`5次/分钟`，连续失败指数锁定）。
+1. **后台认证**：无需在 `.env` 配置明文初始密码；首次部署时 `system_config.admin_password_hash` 为空字符串，前端通过 `GET /api/auth/status` 识别后弹出初始化页面，提交至原子一次性接口 `POST /api/auth/setup`（`WHERE admin_password_hash = ''` 并发防重放）完成 `argon2id` 哈希落库并签发短期 `HttpOnly + SameSite=Strict` JWT 会话 Cookie；登录接口实施 IP 级速率限制（`5次/分钟`，连续失败指数锁定）。
 2. **静态加密存储**：首次启动自动通过环境变量 `MASTER_ENCRYPTION_KEY` 初始化 `cryptography.fernet` 加密器，币安 `API Key / Secret` 与大模型 `API Keys` 入库前全部加密，前端回显一律脱敏（仅展示 `sk-...a1b2`）。
 3. **币安 API 权限最小化**：严格要求用户创建 API Key 时 **仅开启“合约交易”与“读取”权限，绝对禁止开启“提现”权限**，并在币安后台绑定该 2核4G 服务器的公网固定 IP 白名单。
 4. **HTTPS 反向代理**：生产部署建议前置轻量 Caddy / Nginx 终结 TLS（仅开放 443 端口，不对公网裸露 uvicorn 8000 端口）。
@@ -678,6 +678,8 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 
 | 方法 | 路径 | 功能说明 |
 | :--- | :--- | :--- |
+| `GET` | `/api/auth/status` | 查询系统是否已完成首次密码初始化与当前登录态 |
+| `POST` | `/api/auth/setup` | 首次部署一次性设置管理员密码并自动登录 |
 | `POST` | `/api/auth/login` | 密码登录并下发 JWT Cookie |
 | `POST` | `/api/auth/logout` | 注销会话 |
 | `GET` | `/api/dashboard/summary` | 获取当前引擎状态、模式、本金配额、净值、锁定利润、HWM、当日回撤、总风险敞口、Token 今日/累计成本 |

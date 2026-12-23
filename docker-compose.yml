@@ -6,7 +6,8 @@ services:
     ports:
       - "127.0.0.1:${TRADE_AGENT_HOST_PORT:-8000}:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     volumes:
       - ./data:/data
       # 若需在容器内使用 Antigravity CLI (agy 免 Key 模式)，可取消以下挂载注释：

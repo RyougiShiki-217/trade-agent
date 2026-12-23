@@ -14,8 +14,7 @@
 ## 快速启动（Docker 推荐）
 
 ```bash
-cp .env.example .env
-# 编辑 .env 设置强密码 ADMIN_INITIAL_PASSWORD
+# 无需预先配置管理员密码或 .env，首次访问 WebUI 时直接在页面设置
 ./start.sh --docker
 # 或手动指定宿主机端口：TRADE_AGENT_HOST_PORT=8005 docker compose up -d --build
 ```
@@ -26,18 +25,19 @@ cp .env.example .env
 
 ```bash
 # 推荐：一键启动（若缺少前端 dist 会自动构建，8000 被占用自动递增至可用端口）
-ADMIN_INITIAL_PASSWORD=your_strong_pass ./start.sh
+./start.sh
 
 # 后台守护模式启动 & 优雅停止
-ADMIN_INITIAL_PASSWORD=your_strong_pass ./start.sh -d
+./start.sh -d
 ./stop.sh            # 优雅停止（保留交易所端已有持仓与止损单；支持 --docker / -f）
 
 # 或手动启动（保持单进程 workers=1，同样支持端口被占用自动递增）
 cd frontend && bun install && bun run build && cd ..
 cd backend
-TRADE_AGENT_DATA_DIR=../data ADMIN_INITIAL_PASSWORD=your_strong_pass \
-  python3 -m app.main --host 0.0.0.0 --port 8000
+TRADE_AGENT_DATA_DIR=../data python3 -m app.main --host 0.0.0.0 --port 8000
 ```
+
+首次部署启动后，打开浏览器访问 Web 控制台即可直接设置管理员密码（Argon2id 哈希加密存储于本地 SQLite，初始化完成后不可重复覆盖）。
 
 ## 免 API Key 模式：使用本地 Antigravity CLI (`agy`)
 

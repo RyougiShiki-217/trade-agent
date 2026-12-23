@@ -108,6 +108,18 @@ class Repository:
         await self.db.conn.commit()
         return await self.get_config()
 
+    async def initialize_admin_password_once(self, password_hash: str) -> bool:
+        """Atomically set admin_password_hash ONLY when uninitialized ('')."""
+        if not password_hash:
+            raise ValueError("password_hash must not be empty")
+        cur = await self.db.conn.execute(
+            "UPDATE system_config SET admin_password_hash = ?, updated_at = ? "
+            "WHERE id = 1 AND admin_password_hash = ''",
+            (password_hash, utc_now_iso()),
+        )
+        await self.db.conn.commit()
+        return (cur.rowcount or 0) > 0
+
     # ── equity_snapshots ─────────────────────────────────────────────────────
 
     async def insert_equity_snapshot(self, snap: EquitySnapshot) -> int:

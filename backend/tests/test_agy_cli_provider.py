@@ -205,8 +205,7 @@ print(json.dumps({
         await db.close()
 
 
-def test_api_config_and_test_llm_endpoint_with_agy_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "testpass123")
+def test_api_config_and_test_llm_endpoint_with_agy_cli(tmp_path: Path) -> None:
     mock_agy = _write_mock_agy(
         tmp_path / "mock_agy_ping",
         """
@@ -220,7 +219,10 @@ print(json.dumps({
     )
     app = create_app(db_path=tmp_path / "api_agy.db", data_dir=tmp_path, offline=True)
     with TestClient(app) as client:
-        assert client.post("/api/auth/login", json={"password": "testpass123"}).status_code == 200
+        assert (
+            client.post("/api/auth/setup", json={"password": "testpass123", "confirm_password": "testpass123"}).status_code
+            == 200
+        )
 
         r_put = client.put(
             "/api/config",
@@ -279,10 +281,12 @@ print('{"status":"SUCCESS","structured_output":{"ok":true,"reply":"ok"}}')
     if Path("/root/.local/bin/agy").is_file():
         assert resolve_agy_binary(None) == "/root/.local/bin/agy"
 
-    monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "testpass123")
     app = create_app(db_path=tmp_path / "status_agy.db", data_dir=tmp_path, offline=True)
     with TestClient(app) as client:
-        assert client.post("/api/auth/login", json={"password": "testpass123"}).status_code == 200
+        assert (
+            client.post("/api/auth/setup", json={"password": "testpass123", "confirm_password": "testpass123"}).status_code
+            == 200
+        )
         r = client.get(f"/api/config/agy-status?path={fake_agy}")
         assert r.status_code == 200
         data = r.json()

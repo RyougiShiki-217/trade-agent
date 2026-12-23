@@ -16,7 +16,9 @@ from app.api.auth import (
     authenticate_admin,
     create_access_token,
     decode_access_token,
+    extract_token_from_request,
     extract_token_from_ws,
+    get_jwt_secret_from_app,
     require_auth,
 )
 from app.cognitive.llm_router import (
@@ -48,10 +50,58 @@ class LoginBody(BaseModel):
     password: str = Field(min_length=1)
 
 
+class SetupPasswordBody(BaseModel):
+    password: str = Field(min_length=6, max_length=128)
+    confirm_password: str | None = None
+
+
+@router.get("/api/auth/status")
+async def auth_status(request: Request) -> dict[str, bool]:
+    cfg = await _orch(request).repo.get_config()
+    initialized = bool(cfg.admin_password_hash and cfg.admin_password_hash.strip())
+    token = extract_token_from_request(request)
+    authenticated = bool(
+        initialized
+        and token
+        and decode_access_token(token, get_jwt_secret_from_app(request)) is not None
+    )
+    return {"initialized": initialized, "authenticated": authenticated}
+
+
+@router.post("/api/auth/setup")
+async def setup_initial_password(
+    body: SetupPasswordBody, request: Request, response: Response
+) -> dict[str, Any]:
+    if body.confirm_password is not None and body.password != body.confirm_password:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="两次输入的密码不一致")
+    pw_hash = hash_password(body.password)
+    created = await _orch(request).repo.initialize_admin_password_once(pw_hash)
+    if not created:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="管理员密码已完成初始化，请直接登录",
+        )
+    token = create_access_token(request.app.state.jwt_secret)
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="strict",
+        max_age=86400,
+    )
+    return {"ok": True, "token": token}
+
+
 @router.post("/api/auth/login")
 async def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
     ip = request.client.host if request.client else "unknown"
     _rate_limiter.check_allowed(ip)
+    cfg = await _orch(request).repo.get_config()
+    if not cfg.admin_password_hash or not cfg.admin_password_hash.strip():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="系统首次部署尚未设置管理员密码，请刷新页面完成初始化",
+        )
     ok = await authenticate_admin(_orch(request).repo, body.password)
     if not ok:
         _rate_limiter.record_failure(ip)
@@ -680,6 +730,10 @@ async def ws_stream(ws: WebSocket) -> None:
     token = extract_token_from_ws(ws)
     secret = ws.app.state.jwt_secret
     if not token or decode_access_token(token, secret) is None:
+        await ws.close(code=4401)
+        return
+    cfg = await ws.app.state.orchestrator.repo.get_config()
+    if not cfg.admin_password_hash or not cfg.admin_password_hash.strip():
         await ws.close(code=4401)
         return
     hub = ws.app.state.ws_hub

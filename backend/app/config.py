@@ -72,10 +72,6 @@ def get_jwt_secret(data_dir: Path | None = None) -> str:
     return generated
 
 
-def get_admin_initial_password() -> str:
-    return os.environ.get("ADMIN_INITIAL_PASSWORD", "admin123")
-
-
 def is_offline_mode() -> bool:
     return os.environ.get("TRADE_AGENT_OFFLINE", "").lower() in {"1", "true", "yes"}
 

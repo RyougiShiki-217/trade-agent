@@ -104,6 +104,11 @@ async def require_auth(request: Request) -> str:
     payload = decode_access_token(token, get_jwt_secret_from_app(request))
     if payload is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效或过期的令牌")
+    orch = getattr(request.app.state, "orchestrator", None)
+    if orch is not None:
+        cfg = await orch.repo.get_config()
+        if not cfg.admin_password_hash:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="系统尚未设置管理员密码")
     return str(payload.get("sub", "admin"))
 
 

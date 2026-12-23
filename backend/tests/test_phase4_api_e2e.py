@@ -13,8 +13,7 @@ from app.domain.schemas import TraderDecisionOutput
 from app.main import bind_available_socket, create_app
 
 
-def test_full_api_e2e_lifecycle_and_spa(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "testpass123")
+def test_full_api_e2e_lifecycle_and_spa(tmp_path: Path) -> None:
     dist_dir = tmp_path / "dist"
     assets_dir = dist_dir / "assets"
     assets_dir.mkdir(parents=True)
@@ -35,10 +34,30 @@ def test_full_api_e2e_lifecycle_and_spa(tmp_path: Path, monkeypatch: pytest.Monk
         assert "SPA_OK" in r_spa.text
         assert client.get("/healthz").status_code == 200
 
-        # 2. Protected route rejected when unauthenticated
+        # 2. Fresh deployment requires WebUI setup before protected routes or login
+        st0 = client.get("/api/auth/status")
+        assert st0.status_code == 200
+        assert st0.json() == {"initialized": False, "authenticated": False}
         assert client.get("/api/dashboard/summary").status_code == 401
+        assert client.post("/api/auth/login", json={"password": "testpass123"}).status_code == 403
 
-        # 3. Wrong password rejected, right password succeeds
+        # 3. One-time initial password setup, mismatch validation, replay lock, and normal login
+        assert (
+            client.post("/api/auth/setup", json={"password": "testpass123", "confirm_password": "wrong"}).status_code
+            == 400
+        )
+        r_setup = client.post(
+            "/api/auth/setup", json={"password": "testpass123", "confirm_password": "testpass123"}
+        )
+        assert r_setup.status_code == 200
+        assert client.get("/api/auth/status").json() == {"initialized": True, "authenticated": True}
+        # Cannot overwrite password once initialized
+        assert (
+            client.post("/api/auth/setup", json={"password": "hacked123", "confirm_password": "hacked123"}).status_code
+            == 403
+        )
+        assert client.post("/api/auth/logout").status_code == 200
+        assert client.get("/api/auth/status").json() == {"initialized": True, "authenticated": False}
         assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
         r_login = client.post("/api/auth/login", json={"password": "testpass123"})
         assert r_login.status_code == 200
@@ -183,7 +202,6 @@ def test_cli_launcher_skips_occupied_port(tmp_path: Path) -> None:
     env["TRADE_AGENT_DATA_DIR"] = str(tmp_path)
     env["TRADE_AGENT_DB_PATH"] = str(tmp_path / "port_test.db")
     env["TRADE_AGENT_OFFLINE"] = "1"
-    env["ADMIN_INITIAL_PASSWORD"] = "testpass123"
 
     proc = subprocess.Popen(
         [sys.executable, "-m", "app.main", "--host", "127.0.0.1", "--port", str(blocked_port)],
@@ -245,7 +263,6 @@ def test_start_daemon_and_stop_script(tmp_path: Path) -> None:
     env["TRADE_AGENT_DATA_DIR"] = str(tmp_path)
     env["TRADE_AGENT_DB_PATH"] = str(tmp_path / "daemon.db")
     env["TRADE_AGENT_OFFLINE"] = "1"
-    env["ADMIN_INITIAL_PASSWORD"] = "testpass123"
 
     pid_file = tmp_path / ".server.pid"
     port_file = tmp_path / ".active_port"

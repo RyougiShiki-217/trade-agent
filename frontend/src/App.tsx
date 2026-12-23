@@ -12,6 +12,7 @@ type TabKey = "overview" | "positions" | "logs" | "history" | "settings";
 
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
+  const [initialized, setInitialized] = useState<boolean>(true);
   const [tab, setTab] = useState<TabKey>("overview");
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [points, setPoints] = useState<EquityPoint[]>([]);
@@ -65,14 +66,34 @@ export function App() {
       setAuthed(true);
     } catch (err: any) {
       if (err.message === "UNAUTHORIZED") {
+        try {
+          const st = await apiFetch<{ initialized: boolean; authenticated: boolean }>("/api/auth/status");
+          setInitialized(st.initialized);
+        } catch {
+          // ignore status sync errors
+        }
         setAuthed(false);
       }
     }
   }, []);
 
-  useEffect(() => {
-    loadAll();
+  const checkAuthAndLoad = useCallback(async () => {
+    try {
+      const st = await apiFetch<{ initialized: boolean; authenticated: boolean }>("/api/auth/status");
+      setInitialized(st.initialized);
+      if (!st.initialized || !st.authenticated) {
+        setAuthed(false);
+        return;
+      }
+      await loadAll();
+    } catch {
+      setAuthed(false);
+    }
   }, [loadAll]);
+
+  useEffect(() => {
+    checkAuthAndLoad();
+  }, [checkAuthAndLoad]);
 
   // Periodic polling + WebSocket live stream
   useEffect(() => {
@@ -122,7 +143,15 @@ export function App() {
     return <div className="login-shell text-dim">正在连接 trade-agent 后台...</div>;
   }
   if (!authed) {
-    return <LoginPage onSuccess={loadAll} />;
+    return (
+      <LoginPage
+        initialized={initialized}
+        onSuccess={() => {
+          setInitialized(true);
+          loadAll();
+        }}
+      />
+    );
   }
 
   return (
