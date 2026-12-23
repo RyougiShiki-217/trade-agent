@@ -45,6 +45,12 @@ export function SettingsTab({
   const [helper, setHelper] = useState<any>({ ...config.llm_config.helper, api_key: "" });
   const [bnKey, setBnKey] = useState("");
   const [bnSecret, setBnSecret] = useState("");
+  const [binanceEnv, setBinanceEnv] = useState<string>(config.binance_env === "DEMO" ? "DEMO" : "MAINNET");
+  const [proxyUrl, setProxyUrl] = useState<string>(
+    config.proxy_has_auth ? "" : config.proxy_url_masked || ""
+  );
+  const [clearProxy, setClearProxy] = useState(false);
+  const [testingBinance, setTestingBinance] = useState(false);
   const [newPwd, setNewPwd] = useState("");
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -171,6 +177,9 @@ export function SettingsTab({
     setRisk({ ...config.risk_params });
     setChief({ ...config.llm_config.chief, api_key: "" });
     setHelper({ ...config.llm_config.helper, api_key: "" });
+    setBinanceEnv(config.binance_env === "DEMO" ? "DEMO" : "MAINNET");
+    setProxyUrl(config.proxy_has_auth ? "" : config.proxy_url_masked || "");
+    setClearProxy(false);
     setDirty(false);
   }, [config.updated_at]);
 
@@ -202,11 +211,15 @@ export function SettingsTab({
           },
           ...(bnKey ? { binance_api_key: bnKey } : {}),
           ...(bnSecret ? { binance_api_secret: bnSecret } : {}),
+          binance_env: binanceEnv,
+          proxy_url: proxyUrl,
+          clear_proxy: clearProxy,
           ...(newPwd ? { new_admin_password: newPwd } : {}),
         }),
       });
       setBnKey("");
       setBnSecret("");
+      setClearProxy(false);
       setNewPwd("");
       setDirty(false);
       onToast("配置已加密保存并热生效");
@@ -215,6 +228,35 @@ export function SettingsTab({
       onToast(`保存失败: ${err.message}`);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const testBinance = async () => {
+    setTestingBinance(true);
+    try {
+      const res = await apiFetch("/api/config/test-binance", {
+        method: "POST",
+        body: JSON.stringify({
+          binance_env: binanceEnv,
+          proxy_url: proxyUrl,
+          clear_proxy: clearProxy,
+          ...(bnKey ? { binance_api_key: bnKey } : {}),
+          ...(bnSecret ? { binance_api_secret: bnSecret } : {}),
+        }),
+      });
+      if (res.ok) {
+        const proxyTag = res.using_proxy ? `走代理 ${res.proxy_masked || ""}`.trim() : "直连";
+        const balTag = res.auth_tested ? ` · 可用 ${res.usdt_available} USDT` : " · 未填Key仅测行情";
+        onToast(
+          `币安 ${res.env} 连通成功 (${proxyTag} · ${res.latency_ms}ms · BTC=${res.btc_price ?? "-"}${balTag})`
+        );
+      } else {
+        onToast(`币安连通失败 (${res.env}): ${res.error || "未知错误"}`);
+      }
+    } catch (err: any) {
+      onToast(`币安连通测试异常: ${err.message}`);
+    } finally {
+      setTestingBinance(false);
     }
   };
 
@@ -351,7 +393,9 @@ export function SettingsTab({
               className={`btn ${config.execution_mode === "LIVE" ? "btn-danger-solid" : ""}`}
               onClick={() => switchMode("LIVE")}
             >
-              实盘 LIVE
+              {binanceEnv === "DEMO"
+                ? "币安模拟交易 LIVE (Demo)"
+                : "实盘 LIVE (主网)"}
             </button>
             <button className="btn" onClick={resetPaper}>
               <RefreshCcw size={13} /> 重置模拟盘
@@ -527,8 +571,31 @@ export function SettingsTab({
       </div>
 
       <div className="card">
-        <div className="card-title">币安实盘 API 与后台安全</div>
+        <div className="card-title">
+          <span>币安接口环境、API 密钥与 CCXT 代理</span>
+          <button className="btn" disabled={testingBinance} onClick={testBinance}>
+            {testingBinance ? "测试中..." : "测试币安连通性"}
+          </button>
+        </div>
+        {binanceEnv === "DEMO" && (
+          <div className="badge badge-blue" style={{ display: "block", marginBottom: 12, padding: "8px 10px", lineHeight: 1.5, whiteSpace: "normal" }}>
+            币安统一模拟交易 (Demo Trading)：登录 <strong>https://demo.binance.com</strong> 进入「API 管理」创建专用 Demo API Key，填入下方保存后切换至「币安模拟交易 LIVE (Demo)」并点击启动，即可在币安模拟盘网页查看自动下单与止损单。
+          </div>
+        )}
         <div className="form-grid">
+          <div className="field">
+            <label>币安接口环境</label>
+            <select
+              value={binanceEnv}
+              onChange={(e) => {
+                setBinanceEnv(e.target.value);
+                setDirty(true);
+              }}
+            >
+              <option value="MAINNET">主网实盘 (fapi.binance.com)</option>
+              <option value="DEMO">币安模拟交易 Demo Trading (demo-fapi.binance.com)</option>
+            </select>
+          </div>
           <div className="field">
             <label>Binance API Key（已存: {config.binance_api_key_masked || "未配置"}）</label>
             <input type="password" value={bnKey} onChange={(e) => { setBnKey(e.target.value); setDirty(true); }} placeholder="仅开启合约交易，禁止提现" />
@@ -536,6 +603,48 @@ export function SettingsTab({
           <div className="field">
             <label>Binance API Secret</label>
             <input type="password" value={bnSecret} onChange={(e) => { setBnSecret(e.target.value); setDirty(true); }} placeholder="留空表示不修改" />
+          </div>
+          <div className="field">
+            <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span>CCXT 币安代理 Proxy URL（支持 HTTP / HTTPS / SOCKS5，仅用于币安接口与行情）</span>
+              {config.has_proxy && (
+                <button
+                  type="button"
+                  style={{
+                    background: "none",
+                    border: "none",
+                    padding: 0,
+                    color: clearProxy ? "#fca5a5" : "var(--accent, #58a6ff)",
+                    cursor: "pointer",
+                    fontSize: 12,
+                  }}
+                  onClick={() => {
+                    const next = !clearProxy;
+                    setClearProxy(next);
+                    if (next) setProxyUrl("");
+                    setDirty(true);
+                  }}
+                >
+                  {clearProxy ? "取消清空" : "清空已存代理"}
+                </button>
+              )}
+            </label>
+            <input
+              value={proxyUrl}
+              disabled={clearProxy}
+              onChange={(e) => {
+                setProxyUrl(e.target.value);
+                setClearProxy(false);
+                setDirty(true);
+              }}
+              placeholder={
+                clearProxy
+                  ? "保存后将清空代理并恢复直连"
+                  : config.proxy_has_auth
+                    ? `已存认证代理 ${config.proxy_url_masked}（留空不改）`
+                    : "仅币安/CCXT走此代理，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080（留空直连）"
+              }
+            />
           </div>
           <div className="field">
             <label>修改管理员登录密码（可选）</label>

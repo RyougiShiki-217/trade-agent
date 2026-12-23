@@ -1,6 +1,7 @@
 export interface DashboardSummary {
   engine_state: string;
   execution_mode: "PAPER" | "LIVE";
+  binance_env?: "MAINNET" | "DEMO";
   capital_mode: "COMPOUND" | "SIMPLE";
   ws_connected: boolean;
   offline_mode: boolean;

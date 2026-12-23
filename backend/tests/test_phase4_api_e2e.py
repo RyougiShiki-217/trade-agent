@@ -328,3 +328,312 @@ def test_start_daemon_and_stop_script(tmp_path: Path) -> None:
     finally:
         if pid_file.exists():
             subprocess.run([str(stop_sh), "-f"], cwd=str(root_dir), env=env, check=False)
+
+
+@pytest.mark.asyncio
+async def test_legacy_db_migration_and_binance_env_proxy_config(tmp_path: Path) -> None:
+    import aiosqlite
+    from app.db.database import Database
+    from app.domain.enums import BinanceEnv
+    from app.execution.ccxt_utils import (
+        create_binanceusdm_client,
+        get_binance_ws_base,
+        mask_proxy_url,
+        normalize_proxy_url,
+    )
+
+    # 1. Verify legacy system_config table without binance_env / proxy_url_enc migrates cleanly
+    legacy_db = tmp_path / "legacy.db"
+    async with aiosqlite.connect(str(legacy_db)) as conn:
+        await conn.execute(
+            """
+            CREATE TABLE system_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                engine_state TEXT NOT NULL DEFAULT 'STOPPED',
+                execution_mode TEXT NOT NULL DEFAULT 'PAPER',
+                capital_mode TEXT NOT NULL DEFAULT 'COMPOUND',
+                initial_principal_usdt REAL NOT NULL DEFAULT 1000.0,
+                whitelist_symbols_json TEXT NOT NULL DEFAULT '["BTCUSDT"]',
+                risk_params_json TEXT NOT NULL DEFAULT '{}',
+                llm_config_json TEXT NOT NULL DEFAULT '{}',
+                binance_api_key_enc TEXT,
+                binance_api_secret_enc TEXT,
+                admin_password_hash TEXT NOT NULL DEFAULT '',
+                cooldown_until TEXT,
+                hwm_equity_usdt REAL NOT NULL DEFAULT 1000.0,
+                day_start_equity_usdt REAL NOT NULL DEFAULT 1000.0,
+                day_start_date_utc TEXT NOT NULL DEFAULT '2026-01-01',
+                updated_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00+00:00'
+            );
+            """
+        )
+        await conn.execute("INSERT INTO system_config (id) VALUES (1);")
+        await conn.commit()
+
+    db = Database(legacy_db)
+    await db.connect()
+    try:
+        cur = await db.conn.execute("PRAGMA table_info(system_config);")
+        cols = {str(r[1]) for r in await cur.fetchall()}
+        assert "binance_env" in cols and "proxy_url_enc" in cols
+    finally:
+        await db.close()
+
+    # 2. Verify CCXT demo routing, WS URLs, and HTTP/SOCKS proxy helpers
+    assert normalize_proxy_url("127.0.0.1:7890/") == "http://127.0.0.1:7890"
+    assert mask_proxy_url("http://alice:secret99@127.0.0.1:7890") == (
+        "http://alice:****@127.0.0.1:7890",
+        True,
+    )
+    assert get_binance_ws_base(BinanceEnv.DEMO) == "wss://fstream.binance.com/stream"
+    assert get_binance_ws_base(BinanceEnv.MAINNET) == "wss://fstream.binance.com/stream"
+
+    ex_demo = create_binanceusdm_client(binance_env=BinanceEnv.DEMO, proxy_url="http://127.0.0.1:7890")
+    ex_main_socks = create_binanceusdm_client(binance_env=BinanceEnv.MAINNET, proxy_url="socks5://127.0.0.1:1080")
+    try:
+        assert "demo-fapi.binance.com" in ex_demo.urls["api"]["fapiPublic"]
+        assert "fapiData" in ex_demo.urls["api"]
+        assert ex_demo.httpProxy == "http://127.0.0.1:7890"
+        assert "fapi.binance.com" in ex_main_socks.urls["api"]["fapiPublic"]
+        assert ex_main_socks.socksProxy == "socks5://127.0.0.1:1080"
+    finally:
+        await ex_demo.close()
+        await ex_main_socks.close()
+
+    # 2b. Verify legacy "TESTNET" value in SQLite maps safely to BinanceEnv.DEMO
+    from app.db.repositories import Repository
+    legacy_tn_db = tmp_path / "legacy_tn.db"
+    db_tn = Database(legacy_tn_db)
+    await db_tn.connect()
+    try:
+        await db_tn.conn.execute("UPDATE system_config SET binance_env = 'TESTNET' WHERE id = 1")
+        await db_tn.conn.commit()
+        repo_tn = Repository(db_tn)
+        assert (await repo_tn.get_config()).binance_env == BinanceEnv.DEMO
+    finally:
+        await db_tn.close()
+
+    # 3. Verify PUT /api/config masking, validation, auth preservation, and clearing
+    app = create_app(db_path=tmp_path / "env_proxy.db", data_dir=tmp_path, offline=True)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/setup", json={"password": "testpass123", "confirm_password": "testpass123"}).status_code == 200
+        bad = client.put("/api/config", json={"proxy_url": "ftp://bad.host:21"})
+        assert bad.status_code == 400
+        assert client.put("/api/config", json={"binance_env": "TESTNET"}).status_code == 400
+        r_save = client.put(
+            "/api/config",
+            json={"binance_env": "DEMO", "proxy_url": "http://alice:secret99@127.0.0.1:7890"},
+        )
+        assert r_save.status_code == 200
+        cfg = r_save.json()
+        assert cfg["binance_env"] == "DEMO"
+        assert cfg["has_proxy"] is True and cfg["proxy_has_auth"] is True
+        assert cfg["proxy_url_masked"] == "http://alice:****@127.0.0.1:7890"
+        assert "secret99" not in str(cfg)
+        assert client.get("/api/dashboard/summary").json()["binance_env"] == "DEMO"
+
+        # Empty string must NOT wipe auth proxy unless clear_proxy=True
+        r_keep = client.put("/api/config", json={"proxy_url": ""})
+        assert r_keep.status_code == 200
+        assert r_keep.json()["has_proxy"] is True
+
+        r_clear = client.put("/api/config", json={"clear_proxy": True})
+        assert r_clear.status_code == 200
+        assert r_clear.json()["has_proxy"] is False
+        assert r_clear.json()["proxy_url_masked"] == ""
+
+        # Reject portless proxy URLs and query strings
+        assert client.put("/api/config", json={"proxy_url": "socks5://127.0.0.1"}).status_code == 400
+        assert client.put("/api/config", json={"proxy_url": "http://127.0.0.1:7890?a=1"}).status_code == 400
+
+        # Confirm proxy is strictly scoped to CCXT / Binance (not LLMRouter or NewsMacroWorker)
+        assert not hasattr(app.state.orchestrator.llm_router, "proxy_url")
+        assert not hasattr(app.state.orchestrator.news_worker, "proxy_url")
+
+        # Save non-auth proxy and verify test-binance with proxy_url="" tests direct mode
+        r_nonauth = client.put("/api/config", json={"proxy_url": "http://127.0.0.1:7890"})
+        assert r_nonauth.status_code == 200
+        r_test_direct = client.post(
+            "/api/config/test-binance",
+            json={"binance_env": "MAINNET", "proxy_url": ""},
+        )
+        assert r_test_direct.status_code == 200
+        assert r_test_direct.json()["using_proxy"] is False
+        assert r_test_direct.json()["proxy_masked"] == ""
+
+
+@pytest.mark.asyncio
+async def test_ccxt_proxy_end_to_end_http_and_socks5(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import struct
+    from app.execution.ccxt_utils import (
+        create_binanceusdm_client,
+        format_ws_proxy_url,
+        normalize_proxy_url,
+    )
+
+    # Normalization edge cases
+    assert normalize_proxy_url("SOCKS5://127.0.0.1:1080/") == "socks5://127.0.0.1:1080"
+    assert normalize_proxy_url("HTTP://127.0.0.1:7890") == "http://127.0.0.1:7890"
+    assert format_ws_proxy_url("socks5://127.0.0.1:1080") == "socks5h://127.0.0.1:1080"
+    assert format_ws_proxy_url("socks4://127.0.0.1:1080") == "socks4a://127.0.0.1:1080"
+    assert format_ws_proxy_url("http://127.0.0.1:7890") == "http://127.0.0.1:7890"
+    assert format_ws_proxy_url(None) is None
+    with pytest.raises(ValueError):
+        normalize_proxy_url("socks5://127.0.0.1")
+    with pytest.raises(ValueError):
+        normalize_proxy_url("http://127.0.0.1:7890?foo=bar")
+
+    # Generic HTTPS_PROXY/HTTP_PROXY must NOT leak into CCXT client
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9998")
+    monkeypatch.delenv("BINANCE_PROXY", raising=False)
+    ex_direct = create_binanceusdm_client(proxy_url=None)
+    try:
+        assert ex_direct.aiohttp_trust_env is False
+        assert not ex_direct.httpProxy and not ex_direct.httpsProxy and not ex_direct.socksProxy
+    finally:
+        await ex_direct.close()
+
+    # socks4a:// must be normalized to socks4:// for python_socks compatibility
+    ex_s4a = create_binanceusdm_client(proxy_url="SOCKS4A://127.0.0.1:1080")
+    try:
+        assert ex_s4a.socksProxy == "socks4://127.0.0.1:1080"
+    finally:
+        await ex_s4a.close()
+
+    # Local target HTTP server
+    async def handle_target(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        body = b'{"serverTime": 1700000000999}'
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        writer.close()
+
+    target_srv = await asyncio.start_server(handle_target, "127.0.0.1", 0)
+    target_port = target_srv.sockets[0].getsockname()[1]
+
+    # Local HTTP forward + CONNECT proxy
+    http_hits: list[str] = []
+
+    async def handle_http_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        req = await reader.readuntil(b"\r\n\r\n")
+        first_line = req.split(b"\r\n", 1)[0].decode()
+        http_hits.append(first_line)
+        if first_line.startswith("CONNECT "):
+            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+        tr, tw = await asyncio.open_connection("127.0.0.1", target_port)
+        tw.write(f"GET /fapi/v1/time HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n".encode())
+        await tw.drain()
+        data = await tr.read(4096)
+        writer.write(data)
+        await writer.drain()
+        tw.close()
+        writer.close()
+
+    http_proxy_srv = await asyncio.start_server(handle_http_proxy, "127.0.0.1", 0)
+    http_proxy_port = http_proxy_srv.sockets[0].getsockname()[1]
+
+    # Local SOCKS5 proxy
+    socks_hits: list[tuple[int, str, int]] = []
+
+    async def handle_socks5_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        hdr = await reader.readexactly(2)
+        await reader.readexactly(hdr[1])
+        writer.write(b"\x05\x00")
+        await writer.drain()
+        req = await reader.readexactly(4)
+        atyp = req[3]
+        if atyp == 1:
+            addr = ".".join(str(b) for b in await reader.readexactly(4))
+        elif atyp == 3:
+            alen = (await reader.readexactly(1))[0]
+            addr = (await reader.readexactly(alen)).decode()
+        else:
+            addr = "ipv6"
+            await reader.readexactly(16)
+        port = struct.unpack("!H", await reader.readexactly(2))[0]
+        socks_hits.append((atyp, addr, port))
+        writer.write(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+        await writer.drain()
+        tr, tw = await asyncio.open_connection("127.0.0.1", target_port)
+
+        async def pipe(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            try:
+                while chunk := await r.read(4096):
+                    w.write(chunk)
+                    await w.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+
+        await asyncio.gather(pipe(reader, tw), pipe(tr, writer))
+
+    socks_proxy_srv = await asyncio.start_server(handle_socks5_proxy, "127.0.0.1", 0)
+    socks_proxy_port = socks_proxy_srv.sockets[0].getsockname()[1]
+
+    try:
+        # 1. HTTP forward proxy via CCXT
+        ex_http = create_binanceusdm_client(
+            base_url=f"http://127.0.0.1:{target_port}",
+            proxy_url=f"HTTP://127.0.0.1:{http_proxy_port}",
+            timeout_ms=3000,
+        )
+        try:
+            res = await ex_http.fapiPublicGetTime()
+            assert res["serverTime"] == 1700000000999
+        finally:
+            await ex_http.close()
+
+        # 2. HTTPS CONNECT tunneling via CCXT httpProxy
+        ex_connect = create_binanceusdm_client(
+            binance_env="MAINNET",
+            proxy_url=f"http://127.0.0.1:{http_proxy_port}",
+            timeout_ms=3000,
+        )
+        try:
+            with pytest.raises(Exception):
+                await ex_connect.fapiPublicGetTime()
+        finally:
+            await ex_connect.close()
+
+        # 3. SOCKS5 (uppercase) and socks5h via CCXT aiohttp_socks
+        for raw_proxy in (
+            f"SOCKS5://127.0.0.1:{socks_proxy_port}",
+            f"socks5h://127.0.0.1:{socks_proxy_port}",
+        ):
+            ex_socks = create_binanceusdm_client(
+                base_url=f"http://binance.invalid:{target_port}",
+                proxy_url=raw_proxy,
+                timeout_ms=3000,
+            )
+            try:
+                res = await ex_socks.fapiPublicGetTime()
+                assert res["serverTime"] == 1700000000999
+            finally:
+                await ex_socks.close()
+
+        assert any(line.startswith("GET http://127.0.0.1:") for line in http_hits)
+        assert "CONNECT fapi.binance.com:443 HTTP/1.1" in http_hits
+        assert socks_hits == [
+            (3, "binance.invalid", target_port),
+            (3, "binance.invalid", target_port),
+        ]
+    finally:
+        target_srv.close()
+        http_proxy_srv.close()
+        socks_proxy_srv.close()
+        await target_srv.wait_closed()
+        await http_proxy_srv.wait_closed()
+        await socks_proxy_srv.wait_closed()

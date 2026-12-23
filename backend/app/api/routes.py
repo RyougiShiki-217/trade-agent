@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -28,8 +29,9 @@ from app.cognitive.llm_router import (
     resolve_agy_home,
 )
 from app.config import SecretBox, hash_password
-from app.domain.enums import CapitalMode, ExecutionMode, OrderPurpose, ThesisStatus
+from app.domain.enums import BinanceEnv, CapitalMode, EngineState, ExecutionMode, OrderPurpose, ThesisStatus
 from app.domain.models import D, LLMConfig, LLMProviderSlot, RiskParams
+from app.execution.ccxt_utils import create_binanceusdm_client, mask_proxy_url, normalize_proxy_url
 from app.orchestrator import TradingOrchestrator
 
 router = APIRouter()
@@ -172,6 +174,7 @@ async def dashboard_summary(request: Request, _user: str = Depends(require_auth)
     return {
         "engine_state": cfg.engine_state.value,
         "execution_mode": cfg.execution_mode.value,
+        "binance_env": cfg.binance_env.value,
         "capital_mode": cfg.capital_mode.value,
         "ws_connected": orch.ws_hub.connected,
         "offline_mode": orch.offline,
@@ -492,6 +495,8 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
     helper = cfg.llm_config.helper
     bn_key = box.decrypt(cfg.binance_api_key_enc) if cfg.binance_api_key_enc else ""
     bn_sec = box.decrypt(cfg.binance_api_secret_enc) if cfg.binance_api_secret_enc else ""
+    raw_proxy = box.decrypt(cfg.proxy_url_enc) if cfg.proxy_url_enc else ""
+    proxy_masked, proxy_has_auth = mask_proxy_url(raw_proxy)
     c_key = box.decrypt(chief.api_key_enc) if chief.api_key_enc else ""
     h_key = box.decrypt(helper.api_key_enc) if helper.api_key_enc else ""
     chief_agy = resolve_agy_binary(chief.base_url) if chief.is_keyless else None
@@ -503,6 +508,7 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
     return {
         "engine_state": cfg.engine_state.value,
         "execution_mode": cfg.execution_mode.value,
+        "binance_env": cfg.binance_env.value,
         "capital_mode": cfg.capital_mode.value,
         "initial_principal_usdt": float(cfg.initial_principal_usdt),
         "whitelist_symbols": cfg.whitelist_symbols,
@@ -537,6 +543,10 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
         },
         "binance_api_key_masked": box.mask_secret(bn_key),
         "has_binance_credentials": bool(bn_key and bn_sec),
+        "binance_env": cfg.binance_env.value,
+        "proxy_url_masked": proxy_masked,
+        "has_proxy": bool(raw_proxy),
+        "proxy_has_auth": proxy_has_auth,
         "updated_at": cfg.updated_at,
     }
 
@@ -585,6 +595,9 @@ class ConfigUpdateBody(BaseModel):
     helper_llm: LLMSlotUpdate | None = None
     binance_api_key: str | None = None
     binance_api_secret: str | None = None
+    binance_env: str | None = None
+    proxy_url: str | None = None
+    clear_proxy: bool = False
     new_admin_password: str | None = Field(default=None, min_length=6)
 
 
@@ -641,10 +654,35 @@ async def update_config(
         updates["binance_api_key_enc"] = box.encrypt(body.binance_api_key)
     if body.binance_api_secret:
         updates["binance_api_secret_enc"] = box.encrypt(body.binance_api_secret)
+    if body.binance_env is not None:
+        try:
+            target_env = BinanceEnv(body.binance_env.upper().strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="不支持的币安环境类型")
+        if target_env != cfg.binance_env:
+            updates["binance_env"] = target_env
+            if cfg.execution_mode == ExecutionMode.LIVE and cfg.engine_state == EngineState.RUNNING:
+                updates["engine_state"] = EngineState.STOPPED
+    cur_proxy = box.decrypt(cfg.proxy_url_enc) if cfg.proxy_url_enc else None
+    _, cur_has_auth = mask_proxy_url(cur_proxy)
+    if body.clear_proxy:
+        updates["proxy_url_enc"] = None
+    elif body.proxy_url is not None:
+        raw_p = body.proxy_url.strip()
+        if not raw_p:
+            if not cur_has_auth:
+                updates["proxy_url_enc"] = None
+        else:
+            try:
+                norm_p = normalize_proxy_url(raw_p)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            updates["proxy_url_enc"] = box.encrypt(norm_p) if norm_p else None
     if body.new_admin_password:
         updates["admin_password_hash"] = hash_password(body.new_admin_password)
 
     new_cfg = await orch.repo.update_config(**updates)
+    await orch.apply_network_config()
     return _serialize_config_masked(new_cfg, box)
 
 
@@ -713,6 +751,105 @@ async def test_llm_connectivity(
         "reply": res.parsed.reply if res.parsed else None,
         "error": res.error,
     }
+
+
+class TestBinanceBody(BaseModel):
+    binance_env: str | None = None
+    proxy_url: str | None = None
+    clear_proxy: bool = False
+    binance_api_key: str | None = None
+    binance_api_secret: str | None = None
+
+
+@router.post("/api/config/test-binance")
+async def test_binance_connectivity(
+    body: TestBinanceBody, request: Request, _user: str = Depends(require_auth)
+) -> dict[str, Any]:
+    orch = _orch(request)
+    box = _box(request)
+    cfg = await orch.repo.get_config()
+
+    env_raw = body.binance_env.upper().strip() if body.binance_env else cfg.binance_env.value
+    try:
+        target_env = BinanceEnv(env_raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="不支持的币安环境类型")
+
+    cur_proxy = box.decrypt(cfg.proxy_url_enc) if cfg.proxy_url_enc else None
+    _, cur_has_auth = mask_proxy_url(cur_proxy)
+    force_direct = False
+    if body.clear_proxy:
+        eff_proxy: str | None = None
+        force_direct = True
+    elif body.proxy_url is not None:
+        raw_p = body.proxy_url.strip()
+        if raw_p:
+            try:
+                eff_proxy = normalize_proxy_url(raw_p)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        elif cur_has_auth:
+            eff_proxy = cur_proxy
+        else:
+            eff_proxy = None
+            force_direct = True
+    else:
+        eff_proxy = cur_proxy
+
+    key = body.binance_api_key or (box.decrypt(cfg.binance_api_key_enc) if cfg.binance_api_key_enc else "")
+    sec = body.binance_api_secret or (
+        box.decrypt(cfg.binance_api_secret_enc) if cfg.binance_api_secret_enc else ""
+    )
+
+    client = create_binanceusdm_client(
+        api_key=key or None,
+        api_secret=sec or None,
+        binance_env=target_env,
+        proxy_url=eff_proxy,
+        allow_env_fallback=not force_direct,
+        timeout_ms=10000,
+    )
+    actual_proxy = client.httpProxy or client.httpsProxy or client.socksProxy
+    actual_masked, _ = mask_proxy_url(actual_proxy)
+    t0 = time.monotonic()
+    try:
+        await client.load_time_difference()
+        ticker = await client.fapiPublicGetTickerPrice({"symbol": "BTCUSDT"})
+        btc_price = float(ticker["price"]) if isinstance(ticker, dict) and ticker.get("price") is not None else None
+        auth_tested = False
+        usdt_avail: float | None = None
+        if key and sec:
+            bal = await client.fetch_balance()
+            info = bal.get("info") if isinstance(bal.get("info"), dict) else {}
+            assets = info.get("assets") if isinstance(info.get("assets"), list) else []
+            usdt_raw = next((a for a in assets if str(a.get("asset", "")).upper() == "USDT"), None)
+            if usdt_raw is not None and usdt_raw.get("availableBalance") is not None:
+                usdt_avail = float(D(usdt_raw["availableBalance"]))
+            else:
+                usdt_ccxt = bal.get("USDT") if isinstance(bal.get("USDT"), dict) else {}
+                usdt_avail = float(D(usdt_ccxt.get("free", 0)))
+            auth_tested = True
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "ok": True,
+            "env": target_env.value,
+            "using_proxy": bool(actual_proxy),
+            "proxy_masked": actual_masked,
+            "latency_ms": latency_ms,
+            "btc_price": btc_price,
+            "auth_tested": auth_tested,
+            "usdt_available": round(usdt_avail, 2) if usdt_avail is not None else None,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "env": target_env.value,
+            "using_proxy": bool(actual_proxy),
+            "proxy_masked": actual_masked,
+            "error": str(exc)[:400],
+        }
+    finally:
+        await client.close()
 
 
 @router.post("/api/paper/reset")

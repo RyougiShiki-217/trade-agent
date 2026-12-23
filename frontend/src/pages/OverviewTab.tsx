@@ -32,8 +32,20 @@ export function OverviewTab({
         <div className="control-bar">
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <span className={`badge ${st.cls}`}>{st.label}</span>
-            <span className={`badge ${summary.execution_mode === "LIVE" ? "badge-red" : "badge-blue"}`}>
-              {summary.execution_mode === "LIVE" ? "实盘 LIVE" : "模拟盘 PAPER"}
+            <span
+              className={`badge ${
+                summary.execution_mode === "PAPER"
+                  ? "badge-blue"
+                  : summary.binance_env === "DEMO"
+                    ? "badge-amber"
+                    : "badge-red"
+              }`}
+            >
+              {summary.execution_mode === "PAPER"
+                ? "模拟盘 PAPER (本地撮合)"
+                : summary.binance_env === "DEMO"
+                  ? "币安模拟交易 LIVE (Demo)"
+                  : "实盘 LIVE (币安主网)"}
             </span>
             <span className="badge badge-purple">
               {summary.capital_mode === "COMPOUND" ? "自动复利" : "单利锁利"}
