@@ -499,6 +499,8 @@ CREATE TABLE IF NOT EXISTS system_config (
     binance_env TEXT NOT NULL DEFAULT 'MAINNET',
     -- CCXT / 币安专用代理地址 (Fernet 加密)
     proxy_url_enc TEXT,
+    -- 模拟盘最近一次资金费率结算槽 (防重启窗口内重复扣费)
+    last_funding_slot TEXT,
     -- 管理员登录密码哈希 (argon2 / bcrypt)
     admin_password_hash TEXT NOT NULL,
     cooldown_until TEXT,
@@ -603,6 +605,8 @@ CREATE TABLE IF NOT EXISTS orders (
     status TEXT NOT NULL,                                  -- 'NEW' | 'PARTIALLY_FILLED' | 'FILLED' | 'CANCELLED' | 'EXPIRED' | 'REJECTED'
     expire_at TEXT,
     error_message TEXT,
+    leverage INTEGER,                                      -- 限价开仓单杠杆快照（防重启丢失）
+    initial_risk_usdt REAL,                                -- 限价开仓单初始风险额（防重启丢失）
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS system_config (
     binance_api_secret_enc TEXT,
     binance_env TEXT NOT NULL DEFAULT 'MAINNET',
     proxy_url_enc TEXT,
+    last_funding_slot TEXT,
     admin_password_hash TEXT NOT NULL,
     cooldown_until TEXT,
     hwm_equity_usdt REAL NOT NULL DEFAULT 1000.0,
@@ -124,6 +125,8 @@ CREATE TABLE IF NOT EXISTS orders (
     status TEXT NOT NULL,
     expire_at TEXT,
     error_message TEXT,
+    leverage INTEGER,
+    initial_risk_usdt REAL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -227,6 +230,17 @@ class Database:
             await self.conn.execute(
                 "ALTER TABLE system_config ADD COLUMN proxy_url_enc TEXT;"
             )
+        if "last_funding_slot" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE system_config ADD COLUMN last_funding_slot TEXT;"
+            )
+
+        cur_ord = await self.conn.execute("PRAGMA table_info(orders);")
+        ord_cols = {str(r[1]) for r in await cur_ord.fetchall()}
+        if "leverage" not in ord_cols:
+            await self.conn.execute("ALTER TABLE orders ADD COLUMN leverage INTEGER;")
+        if "initial_risk_usdt" not in ord_cols:
+            await self.conn.execute("ALTER TABLE orders ADD COLUMN initial_risk_usdt REAL;")
 
     async def _seed_default_config(self) -> None:
         cur = await self.conn.execute("SELECT id FROM system_config WHERE id = 1")

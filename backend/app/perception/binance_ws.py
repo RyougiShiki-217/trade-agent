@@ -210,6 +210,7 @@ class BinanceWebSocketHub:
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self.connected = False
+        self._initial_backfill_done = False
 
     def build_stream_url(self) -> str:
         streams: list[str] = []
@@ -231,6 +232,7 @@ class BinanceWebSocketHub:
             await self.stop()
         self.binance_env = binance_env
         self.proxy_url = norm_proxy
+        self._initial_backfill_done = False
         if was_running and not self.offline:
             await self.start()
 
@@ -242,6 +244,7 @@ class BinanceWebSocketHub:
             binance_env=self.binance_env,
             proxy_url=self.proxy_url,
         )
+        backfilled_any = False
         try:
             for sym in self.cache.symbols:
                 for iv in INTERVALS:
@@ -268,9 +271,12 @@ class BinanceWebSocketHub:
                         if iv == "5m" and candles:
                             self.cache.quotes[sym].mark_price = D(candles[-1].close)
                             self.cache.quotes[sym].last_update_monotonic = time.monotonic()
+                        backfilled_any = True
                     except Exception as exc:
                         logger.warning("Failed to backfill %s %s klines: %s", sym, iv, exc)
         finally:
+            if backfilled_any:
+                self._initial_backfill_done = True
             await client.close()
 
     async def start(self) -> None:
@@ -294,7 +300,10 @@ class BinanceWebSocketHub:
         backoff = 1.0
         while not self._stop_event.is_set():
             try:
-                await self.backfill_klines()
+                if self._initial_backfill_done:
+                    self._initial_backfill_done = False
+                else:
+                    await self.backfill_klines()
                 url = self.build_stream_url()
                 logger.info("Connecting Binance WS (%d symbols)...", len(self.cache.symbols))
                 ws_proxy = format_ws_proxy_url(resolve_binance_proxy(self.proxy_url))

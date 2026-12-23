@@ -77,6 +77,7 @@ class Repository:
             updated_at=row["updated_at"],
             binance_env=binance_env,
             proxy_url_enc=row["proxy_url_enc"],
+            last_funding_slot=row["last_funding_slot"],
         )
 
     async def update_config(self, **fields: Any) -> SystemConfig:
@@ -92,6 +93,7 @@ class Repository:
             "binance_api_secret_enc": lambda v: v,
             "binance_env": lambda v: v.value if isinstance(v, BinanceEnv) else str(v).upper(),
             "proxy_url_enc": lambda v: v,
+            "last_funding_slot": lambda v: v,
             "admin_password_hash": lambda v: v,
             "cooldown_until": lambda v: v,
             "hwm_equity_usdt": lambda v: float(D(v)),
@@ -455,6 +457,10 @@ class Repository:
             status=OrderStatus(r["status"]),
             expire_at=r["expire_at"],
             error_message=r["error_message"],
+            leverage=int(r["leverage"]) if r["leverage"] is not None else None,
+            initial_risk_usdt=(
+                D(r["initial_risk_usdt"]) if r["initial_risk_usdt"] is not None else None
+            ),
             created_at=r["created_at"],
             updated_at=r["updated_at"],
         )
@@ -466,8 +472,9 @@ class Repository:
                 id, client_order_id, exchange_order_id, position_id, thesis_id,
                 mode, symbol, order_purpose, order_type, side, reduce_only,
                 requested_price, stop_price, avg_fill_price, qty, filled_qty,
-                fee_usdt, status, expire_at, error_message, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                fee_usdt, status, expire_at, error_message, leverage, initial_risk_usdt,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 exchange_order_id = excluded.exchange_order_id,
                 position_id = excluded.position_id,
@@ -480,6 +487,8 @@ class Repository:
                 status = excluded.status,
                 expire_at = excluded.expire_at,
                 error_message = excluded.error_message,
+                leverage = excluded.leverage,
+                initial_risk_usdt = excluded.initial_risk_usdt,
                 updated_at = excluded.updated_at
             """,
             (
@@ -503,6 +512,8 @@ class Repository:
                 order.status.value,
                 order.expire_at,
                 order.error_message,
+                int(order.leverage) if order.leverage is not None else None,
+                float(order.initial_risk_usdt) if order.initial_risk_usdt is not None else None,
                 order.created_at,
                 order.updated_at,
             ),
@@ -835,6 +846,34 @@ class Repository:
                     seen.add(r["position_id"])
         return selected[:limit]
 
+    async def list_unreflected_closed_positions(
+        self, mode: ExecutionMode | None = None, limit: int = 20
+    ) -> list[Position]:
+        """Return closed positions lacking a trade_reflections row (for restart backfill)."""
+        if mode is not None:
+            cur = await self.db.conn.execute(
+                """
+                SELECT p.* FROM positions p
+                LEFT JOIN trade_reflections r ON r.position_id = p.id
+                WHERE p.mode = ? AND p.status != 'OPEN' AND r.position_id IS NULL
+                ORDER BY COALESCE(p.closed_at, p.opened_at) DESC
+                LIMIT ?
+                """,
+                (mode.value, limit),
+            )
+        else:
+            cur = await self.db.conn.execute(
+                """
+                SELECT p.* FROM positions p
+                LEFT JOIN trade_reflections r ON r.position_id = p.id
+                WHERE p.status != 'OPEN' AND r.position_id IS NULL
+                ORDER BY COALESCE(p.closed_at, p.opened_at) DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+        return [self._row_to_position(r) for r in await cur.fetchall()]
+
     # ── Maintenance / Reset ──────────────────────────────────────────────────
 
     async def reset_paper_data(self) -> None:
@@ -846,6 +885,7 @@ class Repository:
         await self.db.conn.execute("DELETE FROM price_watch_alerts WHERE mode = 'PAPER'")
         await self.db.conn.execute("DELETE FROM equity_snapshots WHERE mode = 'PAPER'")
         await self.db.conn.execute("DELETE FROM ai_decision_logs WHERE mode = 'PAPER'")
+        await self.db.conn.execute("UPDATE system_config SET last_funding_slot = NULL WHERE id = 1")
         await self.db.conn.commit()
 
     async def prune_old_records(self, retention_days: int = 90) -> int:

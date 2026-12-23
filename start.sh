@@ -75,18 +75,28 @@ mkdir -p "$TRADE_AGENT_DATA_DIR"
 PID_FILE="$TRADE_AGENT_DATA_DIR/.server.pid"
 PORT_FILE="$TRADE_AGENT_DATA_DIR/.active_port"
 
-if [[ "$DAEMON_MODE" -eq 1 ]]; then
+check_already_running() {
   if [[ -f "$PID_FILE" ]]; then
+    local existing_pid=""
     existing_pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
     if [[ -n "$existing_pid" && "$existing_pid" =~ ^[0-9]+$ ]] && kill -0 "$existing_pid" 2>/dev/null; then
+      local existing_cmd=""
       existing_cmd="$(ps -p "$existing_pid" -o args= 2>/dev/null || true)"
       if [[ "$existing_cmd" == *"app.main"* || "$existing_cmd" == *"uvicorn"* ]]; then
+        local active_port=""
         active_port="$(tr -d '[:space:]' < "$PORT_FILE" 2>/dev/null || echo "?")"
         echo "trade-agent 已在运行 (PID: ${existing_pid}, 端口: ${active_port})"
-        exit 0
+        return 0
       fi
     fi
     rm -f "$PID_FILE" "$PORT_FILE"
+  fi
+  return 1
+}
+
+if [[ "$DAEMON_MODE" -eq 1 ]]; then
+  if check_already_running; then
+    exit 0
   fi
   rm -f "$PORT_FILE"
   cd "$ROOT_DIR/backend"
@@ -111,6 +121,10 @@ if [[ "$DAEMON_MODE" -eq 1 ]]; then
   done
   echo "trade-agent 已在后台启动 (PID: ${new_pid}, 端口: ${chosen_port}, 日志: ${TRADE_AGENT_DATA_DIR}/server.log)"
   exit 0
+fi
+
+if check_already_running; then
+  exit 1
 fi
 
 cd "$ROOT_DIR/backend"

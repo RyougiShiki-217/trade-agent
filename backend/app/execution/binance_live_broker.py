@@ -14,6 +14,7 @@ import asyncio
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -661,11 +662,72 @@ class BinanceLiveBroker:
             qty=qty,
             status=OrderStatus.NEW,
             expire_at=req.expire_at,
+            leverage=req.leverage,
+            initial_risk_usdt=req.initial_risk_usdt,
             created_at=now,
             updated_at=now,
         )
         await self.repo.upsert_order(order)
         return order
+
+    async def fetch_closed_trade_fills(
+        self, symbol: str, pos_side: Side, since_iso: str
+    ) -> tuple[Decimal | None, Decimal, Decimal]:
+        """Fetch closing fills via CCXT `fetch_my_trades` (fail-open).
+
+        Returns `(avg_exit_price, total_closed_qty, total_fee_usdt)` in `Decimal`.
+        """
+        sym = symbol.upper()
+        try:
+            ex = await self._get_exchange()
+            ccxt_sym = to_ccxt_symbol(sym, ex)
+            since_ms: int | None = None
+            try:
+                dt = datetime.fromisoformat(since_iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                since_ms = int(dt.timestamp() * 1000)
+            except Exception:
+                since_ms = None
+            trades = await ex.fetch_my_trades(ccxt_sym, since=since_ms, limit=200)
+        except Exception as exc:
+            logger.warning("Failed to fetch closing trades for %s: %s", sym, exc)
+            return None, Decimal("0"), Decimal("0")
+
+        exit_side_str = "sell" if pos_side == Side.LONG else "buy"
+        total_qty = Decimal("0")
+        total_quote = Decimal("0")
+        total_fee = Decimal("0")
+        for t in trades or []:
+            if not isinstance(t, dict):
+                continue
+            if str(t.get("side", "")).lower() != exit_side_str:
+                continue
+            qty = D(t.get("amount", 0))
+            price = D(t.get("price", 0))
+            if qty <= Decimal("0") or price <= Decimal("0"):
+                continue
+            total_qty += qty
+            total_quote += qty * price
+            fee_obj = t.get("fee") if isinstance(t.get("fee"), dict) else {}
+            if fee_obj and str(fee_obj.get("currency", "USDT")).upper() in ("USDT", ""):
+                total_fee += D(fee_obj.get("cost", 0))
+
+        if total_qty <= Decimal("0"):
+            return None, Decimal("0"), Decimal("0")
+        return total_quote / total_qty, total_qty, total_fee
+
+    async def mount_protection_for_reconciled_position(
+        self, pos: Position, stop_loss: Decimal, take_profits: list[TPStage]
+    ) -> Order:
+        """Mount STOP_MARKET (with retry) and optional TP stages for a recovered LIVE position."""
+        exit_side = OrderSide.SELL if pos.side == Side.LONG else OrderSide.BUY
+        sl_order = await self._place_sl_with_retry(
+            pos.symbol, exit_side, stop_loss, pos.qty_remaining, pos.id, pos.thesis_id, persist=True
+        )
+        if take_profits:
+            await self._place_tp_stages(pos, take_profits)
+        return sl_order
 
     async def update_tpsl(
         self,

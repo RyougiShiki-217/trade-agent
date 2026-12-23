@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Awaitable, Callable
@@ -113,6 +114,19 @@ class TradingOrchestrator:
         self._last_snapshot_at: float = 0.0
         self._last_reconcile_at: float = 0.0
         self._last_prune_date: str = ""
+        self._bg_reflection_tasks: set[asyncio.Task[Any]] = set()
+
+    def _spawn_reflection(self, pos: Any) -> asyncio.Task[Any]:
+        async def _run() -> None:
+            try:
+                await self.reflection_worker.reflect_closed_position(pos)
+            except Exception as exc:
+                logger.warning("Background reflection failed for %s: %s", pos.id, exc)
+
+        task = asyncio.create_task(_run(), name=f"reflect-{pos.id[:8]}")
+        self._bg_reflection_tasks.add(task)
+        task.add_done_callback(self._bg_reflection_tasks.discard)
+        return task
 
     def current_broker_sync(self) -> IBroker:
         if self._active_mode == ExecutionMode.LIVE:
@@ -148,6 +162,71 @@ class TradingOrchestrator:
         for sym in cfg.whitelist_symbols:
             self.cache.ensure_symbol(sym)
         await self.paper_broker.initialize(cfg.whitelist_symbols)
+
+        # Warm kline/mark-price cache before running startup reconciliation or maintenance
+        if not self.offline:
+            try:
+                await asyncio.wait_for(self.ws_hub.backfill_klines(), timeout=12.0)
+            except Exception as exc:
+                logger.warning("Startup kline warmup failed (fail-open): %s", exc)
+
+        # Recover expired cooldowns & stuck RECONCILING state after crash/restart
+        if cfg.engine_state == EngineState.COOLDOWN_DAILY_LOSS and cfg.cooldown_until:
+            if datetime.now(timezone.utc).isoformat() >= cfg.cooldown_until:
+                cfg = await self.repo.update_config(
+                    engine_state=EngineState.RUNNING, cooldown_until=None
+                )
+
+        needs_live_init = (
+            cfg.execution_mode == ExecutionMode.LIVE
+            and cfg.engine_state
+            in (
+                EngineState.RECONCILING,
+                EngineState.RUNNING,
+                EngineState.PAUSED_NO_NEW_ENTRIES,
+                EngineState.COOLDOWN_DAILY_LOSS,
+            )
+            and (not self.offline or getattr(self.live_broker, "_injected_client", False))
+        )
+        if cfg.engine_state == EngineState.RECONCILING:
+            try:
+                if needs_live_init:
+                    await self.live_broker.initialize(cfg.whitelist_symbols)
+                    notes = await self.reconciler.reconcile_live(self.live_broker)
+                    for note in notes:
+                        await self._emit("alert", {"level": "WARNING", "message": note})
+                cfg = await self.repo.update_config(
+                    engine_state=EngineState.RUNNING, cooldown_until=None
+                )
+            except Exception as exc:
+                logger.warning("Startup RECONCILING recovery degraded to paused: %s", exc)
+                cfg = await self.repo.update_config(engine_state=EngineState.PAUSED_NO_NEW_ENTRIES)
+        elif needs_live_init:
+            try:
+                await self.live_broker.initialize(cfg.whitelist_symbols)
+                notes = await self.reconciler.reconcile_live(self.live_broker)
+                for note in notes:
+                    await self._emit("alert", {"level": "WARNING", "message": note})
+            except Exception as exc:
+                logger.warning("Startup LIVE init/reconcile failed: %s", exc)
+                if cfg.engine_state == EngineState.RUNNING:
+                    cfg = await self.repo.update_config(
+                        engine_state=EngineState.PAUSED_NO_NEW_ENTRIES
+                    )
+
+        # Backfill any reflections interrupted by a crash/stop
+        try:
+            unreflected = await self.repo.list_unreflected_closed_positions(limit=20)
+            for pos in unreflected:
+                self._spawn_reflection(pos)
+        except Exception as exc:
+            logger.warning("Startup reflection backfill scan failed: %s", exc)
+
+        # Prevent _maintenance_loop from firing immediately at t=0s before warm state settles
+        now_mono = time.monotonic()
+        self._last_snapshot_at = now_mono
+        self._last_reconcile_at = now_mono
+
         await self.ws_hub.start()
         await self.deriv_poller.start()
         await self.news_worker.start()
@@ -169,6 +248,14 @@ class TradingOrchestrator:
                 pass
             self._bg_task = None
         await self.scheduler.stop()
+        if self._bg_reflection_tasks:
+            pending = list(self._bg_reflection_tasks)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True), timeout=5.0
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Timed out waiting for %d reflection tasks on shutdown", len(pending))
         await self.news_worker.stop()
         await self.deriv_poller.stop()
         await self.ws_hub.stop()
@@ -479,7 +566,7 @@ class TradingOrchestrator:
                 symbol, mark_price, best_bid, best_ask
             )
             for pos in closed_list:
-                asyncio.create_task(self.reflection_worker.reflect_closed_position(pos))
+                self._spawn_reflection(pos)
 
         # 2. Check AI Price Watch Alerts
         await self._check_price_alerts(cfg.execution_mode, symbol, mark_price)
@@ -644,8 +731,6 @@ class TradingOrchestrator:
         return snap
 
     async def _maintenance_loop(self) -> None:
-        import time
-
         while not self._stop_bg.is_set():
             try:
                 now_mono = time.monotonic()
@@ -663,13 +748,17 @@ class TradingOrchestrator:
                 if cfg.execution_mode == ExecutionMode.PAPER:
                     await self.paper_broker.settle_funding_if_due()
 
-                # Periodic 60s LIVE reconciliation
+                # Periodic 60s LIVE reconciliation (self-heal symbol rules if uninitialized)
                 if (
                     cfg.execution_mode == ExecutionMode.LIVE
                     and cfg.engine_state in (EngineState.RUNNING, EngineState.PAUSED_NO_NEW_ENTRIES, EngineState.COOLDOWN_DAILY_LOSS)
                     and now_mono - self._last_reconcile_at >= 60.0
                 ):
                     self._last_reconcile_at = now_mono
+                    if not self.live_broker.symbol_rules and (
+                        not self.offline or getattr(self.live_broker, "_injected_client", False)
+                    ):
+                        await self.live_broker.initialize(cfg.whitelist_symbols)
                     notes = await self.reconciler.reconcile_live(self.live_broker)
                     for note in notes:
                         await self._emit("alert", {"level": "WARNING", "message": note})

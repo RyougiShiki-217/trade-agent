@@ -67,19 +67,35 @@ class PaperBroker:
     async def initialize(self, symbols: list[str]) -> None:
         for sym in symbols:
             self.cache.ensure_symbol(sym)
-        # Reconstruct pending entry metadata from active theses on restart
+        # Reconstruct persisted funding slot and pending entry metadata on restart
         theses = await self.repo.list_theses(ExecutionMode.PAPER, [ThesisStatus.PENDING])
         open_orders = await self.repo.list_open_orders(ExecutionMode.PAPER)
         cfg = await self.repo.get_config()
+        self._last_funding_slot = cfg.last_funding_slot
+        maker_fee = D(cfg.risk_params.maker_fee)
+        taker_fee = D(cfg.risk_params.taker_fee)
         for o in open_orders:
             if o.order_purpose == OrderPurpose.ENTRY and o.thesis_id:
                 th = next((t for t in theses if t.id == o.thesis_id), None)
                 if th:
-                    self._pending_entry_meta[o.id] = (
-                        min(5, cfg.risk_params.max_leverage),
-                        th.invalidation_price,
-                        D("0"),
+                    lev = (
+                        int(o.leverage)
+                        if o.leverage is not None and o.leverage > 0
+                        else min(5, cfg.risk_params.max_leverage)
                     )
+                    sl_price = th.invalidation_price
+                    if o.initial_risk_usdt is not None and o.initial_risk_usdt > Decimal("0"):
+                        risk_usdt = o.initial_risk_usdt
+                    elif o.requested_price is not None and o.requested_price > Decimal("0"):
+                        entry_p = o.requested_price
+                        risk_usdt = (
+                            abs(entry_p - sl_price) * o.qty
+                            + entry_p * o.qty * maker_fee
+                            + sl_price * o.qty * taker_fee
+                        )
+                    else:
+                        risk_usdt = Decimal("0")
+                    self._pending_entry_meta[o.id] = (lev, sl_price, risk_usdt)
 
     async def _fees_and_slippage(self) -> tuple[Decimal, Decimal, Decimal]:
         cfg = await self.repo.get_config()
@@ -306,6 +322,8 @@ class PaperBroker:
             qty=quantize_step(req.qty, rules.step_size),
             status=OrderStatus.NEW,
             expire_at=req.expire_at,
+            leverage=req.leverage,
+            initial_risk_usdt=req.initial_risk_usdt,
             created_at=now,
             updated_at=now,
         )
@@ -569,6 +587,12 @@ class PaperBroker:
                 order.updated_at = now_iso
                 await self.repo.upsert_order(order)
                 self._pending_entry_meta.pop(order.id, None)
+                if order.thesis_id:
+                    th = await self.repo.get_thesis(order.thesis_id)
+                    if th and th.status == ThesisStatus.PENDING:
+                        th.status = ThesisStatus.CANCELLED
+                        th.updated_at = now_iso
+                        await self.repo.upsert_thesis(th)
                 continue
             if order.requested_price is None:
                 continue
@@ -732,9 +756,12 @@ class PaperBroker:
         if now.hour not in (0, 8, 16) or now.minute > 5:
             return Decimal("0")
         slot = f"{now.strftime('%Y-%m-%d')}_{now.hour:02d}"
-        if slot == self._last_funding_slot:
+        cfg = await self.repo.get_config()
+        if slot == self._last_funding_slot or slot == cfg.last_funding_slot:
+            self._last_funding_slot = slot
             return Decimal("0")
         self._last_funding_slot = slot
+        await self.repo.update_config(last_funding_slot=slot)
         total_settled = Decimal("0")
         for pos in await self.repo.list_open_positions(ExecutionMode.PAPER):
             q = self.cache.quotes.get(pos.symbol)

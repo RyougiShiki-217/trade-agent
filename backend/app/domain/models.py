@@ -319,6 +319,7 @@ class SystemConfig:
     updated_at: str
     binance_env: BinanceEnv = BinanceEnv.MAINNET
     proxy_url_enc: str | None = None
+    last_funding_slot: str | None = None
 
 
 @dataclass
@@ -416,6 +417,8 @@ class Order:
     status: OrderStatus = OrderStatus.NEW
     expire_at: str | None = None
     error_message: str | None = None
+    leverage: int | None = None
+    initial_risk_usdt: Decimal | None = None
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
 

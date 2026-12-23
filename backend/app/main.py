@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import logging
 import os
 import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import IO, AsyncIterator
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
@@ -132,17 +133,40 @@ def bind_available_socket(
     raise RuntimeError(f"在端口范围 {start_port}..{end_port} 内未找到可用端口")
 
 
+def acquire_instance_lock(data_dir: Path) -> IO[str]:
+    """Acquire a non-blocking exclusive flock guarding against dual-process DB/exchange access."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir / ".server.lock"
+    fp = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        fp.close()
+        raise RuntimeError(
+            f"检测到同一数据目录 ({data_dir}) 已有 trade-agent 实例在运行，已阻止重复启动！"
+        ) from exc
+    fp.seek(0)
+    fp.truncate()
+    fp.write(str(os.getpid()))
+    fp.flush()
+    return fp
+
+
 def run_server(
     host: str = "0.0.0.0",
     start_port: int = 8000,
     max_tries: int = 100,
 ) -> None:
     """Launch Uvicorn (--workers 1) on the first available port starting from `start_port`."""
-    sock, actual_port = bind_available_socket(host=host, start_port=start_port, max_tries=max_tries)
     data_dir = get_data_dir()
+    lock_fp = acquire_instance_lock(data_dir)
+    sock: socket.socket | None = None
     active_port_file = data_dir / ".active_port"
     pid_file = data_dir / ".server.pid"
     try:
+        sock, actual_port = bind_available_socket(
+            host=host, start_port=start_port, max_tries=max_tries
+        )
         active_port_file.write_text(str(actual_port), encoding="utf-8")
         pid_file.write_text(str(os.getpid()), encoding="utf-8")
         if actual_port != start_port:
@@ -154,9 +178,15 @@ def run_server(
         server = uvicorn.Server(config)
         server.run(sockets=[sock])
     finally:
-        sock.close()
+        if sock is not None:
+            sock.close()
         active_port_file.unlink(missing_ok=True)
         pid_file.unlink(missing_ok=True)
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fp.close()
 
 
 def main() -> None:
