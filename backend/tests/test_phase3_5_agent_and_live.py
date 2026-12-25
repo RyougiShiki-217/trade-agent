@@ -610,3 +610,149 @@ async def test_anomaly_flash_web_recon_enriches_chief_and_fails_open(tmp_path: P
         assert len(chief_logs) == 2 and all(l["status"] == "SUCCESS" for l in chief_logs)
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_news_worker_parses_rss_atom_filters_stale_and_matches_policy_feeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from app.perception.news_macro_worker import (
+        DEFAULT_RSS_FEEDS,
+        NewsMacroWorker,
+        extract_feed_entries,
+    )
+
+    assert len(DEFAULT_RSS_FEEDS) >= 7
+    assert any("theblock.co" in u for u in DEFAULT_RSS_FEEDS)
+    assert any("decrypt.co" in u for u in DEFAULT_RSS_FEEDS)
+    assert any("federalreserve.gov" in u for u in DEFAULT_RSS_FEEDS)
+    assert any("sec.gov" in u for u in DEFAULT_RSS_FEEDS)
+
+    now = datetime(2026, 12, 25, 6, 0, tzinfo=timezone.utc)
+    fresh_rfc = (now - timedelta(minutes=25)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    stale_rfc = (now - timedelta(hours=12)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    fresh_iso = (now - timedelta(minutes=40)).isoformat().replace("+00:00", "Z")
+    stale_iso = (now - timedelta(hours=18)).isoformat().replace("+00:00", "Z")
+
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item><title>Federal Reserve issues FOMC statement on interest rates</title><pubDate>{fresh_rfc}</pubDate></item>
+      <item><title>Old Bitcoin headline from yesterday</title><pubDate>{stale_rfc}</pubDate></item>
+    </channel></rss>"""
+    atom_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry><title>White House unveils new executive order on crypto reserve</title><updated>{fresh_iso}</updated></entry>
+      <entry><title>Stale SEC notice</title><updated>{stale_iso}</updated></entry>
+    </feed>"""
+
+    assert extract_feed_entries(rss_xml, max_age_hours=6.0, now_utc=now) == [
+        "Federal Reserve issues FOMC statement on interest rates"
+    ]
+    assert extract_feed_entries(atom_xml, max_age_hours=6.0, now_utc=now) == [
+        "White House unveils new executive order on crypto reserve"
+    ]
+
+    # Verify _fetch_filtered_headlines prefixes [Fed] / [SEC] / [TheBlock] and filters stale items
+    now_real = datetime.now(timezone.utc)
+    real_fresh = (now_real - timedelta(minutes=10)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    feed_bodies = {
+        "https://www.federalreserve.gov/feeds/press_all.xml": (
+            f"<rss><channel><item><title>Federal Reserve releases monetary policy update</title>"
+            f"<pubDate>{real_fresh}</pubDate></item></channel></rss>"
+        ),
+        "https://www.sec.gov/news/pressreleases.rss": (
+            f"<rss><channel><item><title>SEC announces digital asset enforcement action</title>"
+            f"<pubDate>{real_fresh}</pubDate></item></channel></rss>"
+        ),
+        "https://www.theblock.co/rss.xml": (
+            f"<rss><channel><item><title>Trump signals sudden tariff hike ahead of market open</title>"
+            f"<pubDate>{real_fresh}</pubDate></item>"
+            f"<item><title>Top meme coin fashion collab</title>"
+            f"<pubDate>{real_fresh}</pubDate></item></channel></rss>"
+        ),
+    }
+
+    class FakeResp:
+        def __init__(self, text: str) -> None:
+            self.status_code = 200
+            self.text = text
+
+    class FakeAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str) -> FakeResp:
+            return FakeResp(feed_bodies[url])
+
+    monkeypatch.setattr("app.perception.news_macro_worker.httpx.AsyncClient", FakeAsyncClient)
+    worker = NewsMacroWorker(rss_feeds=list(feed_bodies.keys()))
+    assert worker.poll_interval_sec == 300.0
+    headlines = await worker._fetch_filtered_headlines()
+    assert "[Fed] Federal Reserve releases monetary policy update" in headlines
+    assert "[SEC] SEC announces digital asset enforcement action" in headlines
+    assert "[TheBlock] Trump signals sudden tariff hike ahead of market open" in headlines
+    assert not any("meme coin fashion" in h for h in headlines)
+
+
+@pytest.mark.asyncio
+async def test_rapid_price_shock_and_5m_shock_trigger_anomaly_with_cooldown(
+    tmp_path: Path,
+) -> None:
+    from app.orchestrator import TradingOrchestrator
+    from app.perception.indicators import Candle
+
+    db = Database(tmp_path / "shock.db")
+    await db.connect()
+    try:
+        box = SecretBox(data_dir=tmp_path)
+        orch = TradingOrchestrator(db, box, offline=True)
+        await orch.repo.update_config(engine_state=EngineState.RUNNING)
+
+        # 1. Normal 0.4% wiggle must NOT trigger anomaly
+        t0 = 1000.0
+        orch.cache.update_mark_price("BTCUSDT", D("100000"), D("0.0001"), 0, now_monotonic=t0)
+        orch.cache.update_mark_price("BTCUSDT", D("99600"), D("0.0001"), 0, now_monotonic=t0 + 45.0)
+        assert not orch._detect_rapid_price_shock("BTCUSDT", D("99600"), now_monotonic=t0 + 45.0)
+        assert len(orch.scheduler._pending) == 0
+
+        # 2. Sudden -2.5% drop within 90s MUST immediately trigger VOLATILITY_OI_ANOMALY
+        orch.cache.update_mark_price("BTCUSDT", D("97500"), D("0.0001"), 0, now_monotonic=t0 + 90.0)
+        assert orch._detect_rapid_price_shock("BTCUSDT", D("97500"), now_monotonic=t0 + 90.0)
+        assert len(orch.scheduler._pending) == 1
+        ev = orch.scheduler._pending[0]
+        assert ev.trigger_type == TriggerType.VOLATILITY_OI_ANOMALY
+        assert ev.symbol == "BTCUSDT"
+        assert "rapid price shock" in ev.summary
+
+        # 3. Follow-up tick right after on same symbol MUST be suppressed by cooldown
+        orch.cache.update_mark_price("BTCUSDT", D("97000"), D("0.0001"), 0, now_monotonic=t0 + 100.0)
+        assert not orch._detect_rapid_price_shock("BTCUSDT", D("97000"), now_monotonic=t0 + 100.0)
+        assert len(orch.scheduler._pending) == 1
+
+        # 4. Sharp 5m candle shock on ETHUSDT (after global 2m cooldown) triggers immediately
+        orch.scheduler._last_anomaly_global_at = 0.0
+        shock_5m = Candle(
+            open_time_ms=1700000000000,
+            open=3000.0,
+            high=3010.0,
+            low=2925.0,
+            close=2930.0,  # -2.33% body, 2.83% range
+            volume=5000.0,
+            close_time_ms=1700000299999,
+            quote_volume=15_000_000.0,
+            taker_buy_quote=4_000_000.0,
+            is_closed=True,
+        )
+        assert await orch._detect_5m_shock("ETHUSDT", shock_5m)
+        assert any(
+            e.symbol == "ETHUSDT" and "5m shock" in e.summary for e in orch.scheduler._pending
+        )
+    finally:
+        await db.close()

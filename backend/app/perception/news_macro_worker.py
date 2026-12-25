@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import hashlib
 import logging
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
 import httpx
@@ -16,6 +18,10 @@ from app.domain.enums import HazardLevel
 from app.domain.models import MacroHazardState, utc_now_iso
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_HTTP_HEADERS = {
+    "User-Agent": "trade-agent/1.0 (private crypto macro monitor)",
+}
 
 KEYWORDS = (
     "btc",
@@ -41,15 +47,133 @@ KEYWORDS = (
     "crash",
     "bankrupt",
     "liquidation",
+    "trump",
+    "white house",
+    "treasury",
+    "sanction",
+    "interest rate",
+    "rate cut",
+    "rate hike",
+    "recession",
+    "inflation",
+    "usdt",
+    "tether",
+    "usdc",
+    "coinbase",
+    "bybit",
+    "okx",
+    "reserve",
+    "executive order",
+    "outage",
+    "halted",
+)
+
+OFFICIAL_POLICY_KEYWORDS = (
+    "fomc",
+    "federal reserve",
+    "monetary policy",
+    "digital asset",
+    "bitcoin",
+    "crypto",
+    "enforcement",
+    "etf",
 )
 
 DEFAULT_RSS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
     "https://cointelegraph.com/rss",
+    "https://www.theblock.co/rss.xml",
+    "https://decrypt.co/feed",
+    (
+        "https://news.google.com/rss/search"
+        "?q=(bitcoin+OR+crypto+OR+binance+OR+ethereum)+(trump+OR+fed+OR+powell+OR+sec+OR+tariff+OR+fomc+OR+cpi+OR+hack+OR+etf)+when:2h"
+        "&hl=en-US&gl=US&ceid=US:en"
+    ),
+    "https://www.federalreserve.gov/feeds/press_all.xml",
+    "https://www.sec.gov/news/pressreleases.rss",
 ]
 
 SummarizeCallback = Callable[[list[str]], Awaitable[MacroHazardState | None]]
 BlackSwanCallback = Callable[[MacroHazardState], Awaitable[None]]
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower() if "}" in tag else tag.lower()
+
+
+def _feed_source_label(url: str) -> str:
+    low = url.lower()
+    if "federalreserve.gov" in low:
+        return "Fed"
+    if "sec.gov" in low:
+        return "SEC"
+    if "theblock.co" in low:
+        return "TheBlock"
+    if "decrypt.co" in low:
+        return "Decrypt"
+    if "coindesk.com" in low:
+        return "CoinDesk"
+    if "cointelegraph.com" in low:
+        return "Cointelegraph"
+    if "news.google.com" in low:
+        return "BreakingWire"
+    host = urllib.parse.urlparse(url).hostname or "RSS"
+    return host.replace("www.", "")
+
+
+def _parse_item_timestamp(raw_ts: str | None) -> datetime | None:
+    if not raw_ts or not raw_ts.strip():
+        return None
+    val = raw_ts.strip()
+    try:
+        dt = email.utils.parsedate_to_datetime(val)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        pass
+    try:
+        iso_val = val[:-1] + "+00:00" if val.endswith("Z") else val
+        dt = datetime.fromisoformat(iso_val)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def extract_feed_entries(
+    xml_text: str,
+    *,
+    limit: int = 15,
+    max_age_hours: float | None = 6.0,
+    now_utc: datetime | None = None,
+) -> list[str]:
+    """Parse RSS 2.0 (<item>) or Atom 1.0 (<entry>) headlines, filtering stale items fail-open."""
+    root = ET.fromstring(xml_text)
+    now = now_utc or datetime.now(timezone.utc)
+    titles: list[str] = []
+
+    for elem in root.iter():
+        tag = _local_tag(elem.tag)
+        if tag not in ("item", "entry"):
+            continue
+        title_text: str | None = None
+        ts_text: str | None = None
+        for child in elem:
+            ctag = _local_tag(child.tag)
+            if ctag == "title" and title_text is None and child.text:
+                title_text = child.text.strip()
+            elif ctag in ("pubdate", "updated", "published", "date") and ts_text is None and child.text:
+                ts_text = child.text.strip()
+        if not title_text:
+            continue
+        if max_age_hours is not None and ts_text:
+            pub_dt = _parse_item_timestamp(ts_text)
+            if pub_dt is not None:
+                age_hours = (now - pub_dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+                if age_hours > max_age_hours:
+                    continue
+        titles.append(title_text)
+        if len(titles) >= limit:
+            break
+    return titles
 
 
 class NewsMacroWorker:
@@ -59,10 +183,11 @@ class NewsMacroWorker:
         self,
         summarize_fn: SummarizeCallback | None = None,
         on_black_swan: BlackSwanCallback | None = None,
-        poll_interval_sec: float = 600.0,
+        poll_interval_sec: float = 300.0,
         active_recon_interval_sec: float = 1800.0,
         offline: bool = False,
         rss_feeds: list[str] | None = None,
+        max_item_age_hours: float = 6.0,
     ) -> None:
         self.summarize_fn = summarize_fn
         self.on_black_swan = on_black_swan
@@ -70,6 +195,7 @@ class NewsMacroWorker:
         self.active_recon_interval_sec = active_recon_interval_sec
         self.offline = offline
         self.rss_feeds = rss_feeds or DEFAULT_RSS_FEEDS
+        self.max_item_age_hours = max_item_age_hours
         self.state = MacroHazardState()
         self._seen_hashes: set[str] = set()
         self._last_recon_mono: float = 0.0
@@ -142,22 +268,24 @@ class NewsMacroWorker:
         )
         out: list[str] = []
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
+            async with httpx.AsyncClient(
+                timeout=4.0, headers=DEFAULT_HTTP_HEADERS, follow_redirects=True
+            ) as client:
                 r = await client.get(url)
                 if r.status_code != 200:
                     return []
-                root = ET.fromstring(r.text)
-                for item in root.findall(".//item")[:limit]:
-                    title_el = item.find("title")
-                    if title_el is not None and title_el.text:
-                        out.append(title_el.text.strip())
+                out = extract_feed_entries(
+                    r.text, limit=limit, max_age_hours=self.max_item_age_hours
+                )
         except Exception as exc:
             logger.debug("Quick symbol RSS search failed (fail-open): %s", exc)
         return out
 
     async def _fetch_fear_greed(self) -> tuple[int | None, str | None]:
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(
+                timeout=8.0, headers=DEFAULT_HTTP_HEADERS, follow_redirects=True
+            ) as client:
                 r = await client.get("https://api.alternative.me/fng/?limit=1")
                 r.raise_for_status()
                 items = r.json().get("data", [])
@@ -169,29 +297,35 @@ class NewsMacroWorker:
 
     async def _fetch_filtered_headlines(self) -> list[str]:
         fresh: list[str] = []
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(
+            timeout=10.0, headers=DEFAULT_HTTP_HEADERS, follow_redirects=True
+        ) as client:
             for url in self.rss_feeds:
                 if self._stop_event.is_set():
                     break
+                source = _feed_source_label(url)
+                is_official_policy = source in ("Fed", "SEC")
                 try:
                     r = await client.get(url)
                     if r.status_code != 200:
                         continue
-                    root = ET.fromstring(r.text)
-                    for item in root.findall(".//item")[:15]:
-                        title_el = item.find("title")
-                        if title_el is None or not title_el.text:
-                            continue
-                        title = title_el.text.strip()
-                        digest = hashlib.sha256(title.encode("utf-8")).hexdigest()[:16]
+                    titles = extract_feed_entries(
+                        r.text, limit=15, max_age_hours=self.max_item_age_hours
+                    )
+                    for title in titles:
+                        digest = hashlib.sha256(title.lower().encode("utf-8")).hexdigest()[:16]
                         if digest in self._seen_hashes:
                             continue
                         self._seen_hashes.add(digest)
                         lower = title.lower()
-                        if any(k in lower for k in KEYWORDS):
-                            fresh.append(title)
+                        matched = any(k in lower for k in KEYWORDS) or (
+                            is_official_policy
+                            and any(k in lower for k in OFFICIAL_POLICY_KEYWORDS)
+                        )
+                        if matched:
+                            fresh.append(f"[{source}] {title}")
                 except Exception as exc:
                     logger.debug("RSS fetch failed for %s (fail-open): %s", url, exc)
         if len(self._seen_hashes) > 1000:
             self._seen_hashes = set(list(self._seen_hashes)[-500:])
-        return fresh[:12]
+        return fresh[:15]

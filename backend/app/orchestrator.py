@@ -481,7 +481,7 @@ class TradingOrchestrator:
         base_asset = symbol.upper().replace("USDT", "") or symbol.upper()
         try:
             quick_headlines = await self.news_worker.fetch_symbol_search_headlines(
-                f"{base_asset} crypto when:2h", limit=5
+                f"({base_asset} OR crypto OR bitcoin) when:2h", limit=6
             )
         except Exception:
             quick_headlines = []
@@ -573,8 +573,9 @@ class TradingOrchestrator:
         # 2. Check AI Price Watch Alerts
         await self._check_price_alerts(cfg.execution_mode, symbol, mark_price)
 
-        # 3. Rule 6 drawdown check on running / paused states
+        # 3. Rule 6 drawdown check & rapid 1m-5m price shock recon on running / paused states
         if cfg.engine_state in (EngineState.RUNNING, EngineState.PAUSED_NO_NEW_ENTRIES):
+            self._detect_rapid_price_shock(symbol, mark_price)
             await self.check_and_enforce_drawdown()
 
     async def _check_price_alerts(
@@ -611,7 +612,9 @@ class TradingOrchestrator:
         cfg = await self.repo.get_config()
         if cfg.engine_state not in (EngineState.RUNNING, EngineState.PAUSED_NO_NEW_ENTRIES):
             return
-        if interval == "15m":
+        if interval == "5m":
+            await self._detect_5m_shock(symbol, candle)
+        elif interval == "15m":
             await self._detect_anomaly(symbol, candle)
         # Adaptive heartbeat: 15m when holding positions/pending orders, 1h when completely flat
         if interval in ("15m", "1h"):
@@ -623,6 +626,61 @@ class TradingOrchestrator:
                 self.scheduler.enqueue(TriggerType.ADAPTIVE_HEARTBEAT, "15m active position / pending order review heartbeat")
             elif not has_activity and interval == "1h":
                 self.scheduler.enqueue(TriggerType.ADAPTIVE_HEARTBEAT, "1h flat-portfolio market scan heartbeat")
+
+    def _detect_rapid_price_shock(
+        self,
+        symbol: str,
+        mark_price: Decimal,
+        *,
+        now_monotonic: float | None = None,
+    ) -> bool:
+        """Immediately trigger Helper anomaly web recon on sharp 1m/5m price shocks."""
+        sym = symbol.upper()
+        move_60 = self.cache.get_rapid_price_move_pct(
+            sym, window_sec=60.0, now_monotonic=now_monotonic
+        )
+        move_300 = self.cache.get_rapid_price_move_pct(
+            sym, window_sec=300.0, now_monotonic=now_monotonic
+        )
+        chosen: tuple[float, float] | None = None
+        if move_60 is not None and abs(move_60[0]) >= 1.8:
+            chosen = move_60
+        elif move_300 is not None and abs(move_300[0]) >= 2.2:
+            chosen = move_300
+        if chosen is None:
+            return False
+        pct, elapsed_sec = chosen
+        return self.scheduler.enqueue(
+            TriggerType.VOLATILITY_OI_ANOMALY,
+            f"{sym} rapid price shock: {pct:+.2f}% in {elapsed_sec:.0f}s (mark={mark_price})",
+            symbol=sym,
+            now_monotonic=now_monotonic,
+        )
+
+    async def _detect_5m_shock(self, symbol: str, candle: Candle) -> bool:
+        if candle.open <= 0:
+            return False
+        sym = symbol.upper()
+        body_pct = (candle.close - candle.open) / candle.open * 100.0
+        range_pct = (candle.high - candle.low) / candle.open * 100.0
+        candles = self.cache.get_candles(sym, "5m")
+        avg_vol = (
+            sum(c.volume for c in candles[-21:-1]) / 20.0 if len(candles) >= 22 else 0.0
+        )
+        reasons: list[str] = []
+        if abs(body_pct) >= 2.0:
+            reasons.append(f"5m body {body_pct:+.2f}%")
+        if range_pct >= 2.5:
+            reasons.append(f"5m range {range_pct:.2f}%")
+        if avg_vol > 0 and candle.volume > 4.0 * avg_vol and range_pct >= 1.5:
+            reasons.append(f"5m volume > 4x MA20 with {range_pct:.2f}% range")
+        if not reasons:
+            return False
+        return self.scheduler.enqueue(
+            TriggerType.VOLATILITY_OI_ANOMALY,
+            f"{sym} 5m shock: {', '.join(reasons)}",
+            symbol=sym,
+        )
 
     async def _detect_anomaly(self, symbol: str, candle: Candle) -> None:
         candles = self.cache.get_candles(symbol, "15m")

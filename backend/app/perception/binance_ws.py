@@ -63,6 +63,9 @@ class SymbolQuote:
     cvd_15m_bucket: int = 0
     last_update_monotonic: float = 0.0
     derivatives: DerivativesSnapshot = field(default_factory=DerivativesSnapshot)
+    recent_marks: deque[tuple[float, float]] = field(
+        default_factory=lambda: deque(maxlen=360)
+    )
 
     def book_imbalance(self) -> float:
         total = float(self.bid_qty + self.ask_qty)
@@ -114,20 +117,55 @@ class MarketDataCache:
         return list(dq) if dq else []
 
     def update_mark_price(
-        self, symbol: str, mark_price: Decimal, funding_rate: Decimal, next_funding_ms: int
+        self,
+        symbol: str,
+        mark_price: Decimal,
+        funding_rate: Decimal,
+        next_funding_ms: int,
+        *,
+        now_monotonic: float | None = None,
     ) -> None:
         sym = self.ensure_symbol(symbol)
         q = self.quotes[sym]
+        now_mono = now_monotonic if now_monotonic is not None else time.monotonic()
         q.mark_price = mark_price
         q.funding_rate = funding_rate
         q.next_funding_time_ms = next_funding_ms
         q.derivatives.funding_rate = float(funding_rate)
         q.derivatives.next_funding_time_ms = next_funding_ms
-        q.last_update_monotonic = time.monotonic()
+        q.last_update_monotonic = now_mono
+        if mark_price > Decimal("0"):
+            q.recent_marks.append((now_mono, float(mark_price)))
         if q.best_bid <= 0:
             q.best_bid = mark_price
         if q.best_ask <= 0:
             q.best_ask = mark_price
+
+    def get_rapid_price_move_pct(
+        self,
+        symbol: str,
+        window_sec: float = 300.0,
+        *,
+        now_monotonic: float | None = None,
+    ) -> tuple[float, float] | None:
+        """Return (signed_move_pct, elapsed_sec) for the largest move ending at latest mark."""
+        q = self.quotes.get(symbol.upper())
+        if q is None or not q.recent_marks:
+            return None
+        now_mono = now_monotonic if now_monotonic is not None else time.monotonic()
+        samples = [
+            (ts, p) for ts, p in q.recent_marks if p > 0.0 and 0.0 <= now_mono - ts <= window_sec
+        ]
+        if len(samples) < 2:
+            return None
+        cur_ts, cur_p = samples[-1]
+        hi_ts, hi_p = max(samples, key=lambda x: x[1])
+        lo_ts, lo_p = min(samples, key=lambda x: x[1])
+        drop_pct = (cur_p - hi_p) / hi_p * 100.0
+        rally_pct = (cur_p - lo_p) / lo_p * 100.0
+        if abs(drop_pct) >= abs(rally_pct):
+            return drop_pct, max(0.0, cur_ts - hi_ts)
+        return rally_pct, max(0.0, cur_ts - lo_ts)
 
     def update_book_ticker(
         self, symbol: str, bid: Decimal, ask: Decimal, bid_qty: Decimal, ask_qty: Decimal
