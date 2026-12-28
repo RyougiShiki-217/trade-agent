@@ -1,11 +1,14 @@
 import React from "react";
+import type { CapitalTransferItem } from "../api";
 
 export function HistoryTab({
   history,
   reflections,
+  transfers = [],
 }: {
   history: { stats: any; items: any[]; total: number };
   reflections: any[];
+  transfers?: CapitalTransferItem[];
 }) {
   return (
     <div>
@@ -66,6 +69,60 @@ export function HistoryTab({
                     <td className="mono text-dim">{p.fees_paid_usdt} / {p.funding_paid_usdt}</td>
                     <td>{p.close_reason || p.status}</td>
                     <td className="text-dim">{p.closed_at ? p.closed_at.slice(0, 19).replace("T", " ") : "-"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <div className="card-title">资金划转流水 ({transfers.length})</div>
+        {transfers.length === 0 ? (
+          <div className="empty-state">暂无出入金记录</div>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>类型</th>
+                  <th>来源</th>
+                  <th>金额 (USDT)</th>
+                  <th>利润/本金拆分</th>
+                  <th>权益变化</th>
+                  <th>NAV</th>
+                  <th>备注</th>
+                </tr>
+              </thead>
+              <tbody>
+                {transfers.map((t) => (
+                  <tr key={t.id}>
+                    <td className="text-dim">{t.created_at.slice(0, 19).replace("T", " ")}</td>
+                    <td>
+                      <span className={`badge ${t.type === "DEPOSIT" ? "badge-green" : "badge-amber"}`}>
+                        {t.type === "DEPOSIT" ? "入金" : "出金"}
+                      </span>
+                    </td>
+                    <td>
+                      <span className={`badge ${t.source === "BINANCE_SYNC" ? "badge-blue" : "badge-dim"}`}>
+                        {t.source === "BINANCE_SYNC" ? "币安同步" : "手动录入"}
+                      </span>
+                    </td>
+                    <td className={`mono ${t.type === "DEPOSIT" ? "pos-green" : "pos-amber"}`}>
+                      {t.type === "DEPOSIT" ? "+" : "-"}{t.amount_usdt.toFixed(2)}
+                    </td>
+                    <td className="mono text-dim">
+                      {t.type === "WITHDRAW"
+                        ? `利 ${t.from_profit_usdt.toFixed(2)} / 本 ${t.from_principal_usdt.toFixed(2)}`
+                        : `本 +${t.amount_usdt.toFixed(2)}`}
+                    </td>
+                    <td className="mono text-dim">
+                      {t.equity_before.toFixed(2)} → {t.equity_after.toFixed(2)}
+                    </td>
+                    <td className="mono">{t.nav_after.toFixed(4)}</td>
+                    <td className="text-dim">{t.note || "-"}</td>
                   </tr>
                 ))}
               </tbody>

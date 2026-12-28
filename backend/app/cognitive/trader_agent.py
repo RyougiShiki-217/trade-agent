@@ -82,12 +82,14 @@ class TraderAgent:
         open_orders = await broker.get_open_orders()
         theses = await self.repo.list_theses(mode, [ThesisStatus.ACTIVE, ThesisStatus.PENDING])
         alerts = await self.repo.list_alerts(mode, include_inactive=False)
+        acc = await self.repo.get_capital_account(mode)
 
         equity = self.risk_engine.compute_equity_state(
-            cfg.initial_principal_usdt,
+            acc.principal_usdt,
             balance.realized_pnl,
             balance.unrealized_pnl,
             cfg.capital_mode,
+            withdrawn_profit_usdt=acc.withdrawn_profit_usdt,
         )
 
         # Map pending entry orders to their thesis invalidation stop loss

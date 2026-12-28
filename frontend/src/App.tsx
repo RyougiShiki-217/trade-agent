@@ -1,6 +1,14 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Activity, Bot, History, Layers, LogOut, Settings, ShieldCheck } from "lucide-react";
-import { apiFetch, type ActivePosition, type DashboardSummary, type DecisionLog, type EquityPoint } from "./api";
+import {
+  apiFetch,
+  type ActivePosition,
+  type CapitalTransferItem,
+  type DashboardSummary,
+  type DecisionLog,
+  type EquityPoint,
+  type EquityTransferMarker,
+} from "./api";
 import { LoginPage } from "./pages/LoginPage";
 import { OverviewTab } from "./pages/OverviewTab";
 import { PositionsTab } from "./pages/PositionsTab";
@@ -16,6 +24,8 @@ export function App() {
   const [tab, setTab] = useState<TabKey>("overview");
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [points, setPoints] = useState<EquityPoint[]>([]);
+  const [chartTransfers, setChartTransfers] = useState<EquityTransferMarker[]>([]);
+  const [transfers, setTransfers] = useState<CapitalTransferItem[]>([]);
   const [positions, setPositions] = useState<ActivePosition[]>([]);
   const [orders, setOrders] = useState<any[]>([]);
   const [alerts, setAlerts] = useState<any[]>([]);
@@ -36,9 +46,9 @@ export function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [sum, eq, pos, ord, al, lg, hi, rf, cfg] = await Promise.all([
+      const [sum, eq, pos, ord, al, lg, hi, rf, cfg, tr] = await Promise.all([
         apiFetch<DashboardSummary>("/api/dashboard/summary"),
-        apiFetch<{ points: EquityPoint[] }>("/api/equity/history?range=30d"),
+        apiFetch<{ points: EquityPoint[]; transfers?: EquityTransferMarker[] }>("/api/equity/history?range=30d"),
         apiFetch<{ items: ActivePosition[] }>("/api/positions/active"),
         apiFetch<{ items: any[] }>("/api/orders/pending"),
         apiFetch<{ items: any[] }>("/api/alerts"),
@@ -46,9 +56,12 @@ export function App() {
         apiFetch<{ stats: any; items: any[]; total: number }>("/api/positions/history?page=1&page_size=50"),
         apiFetch<{ items: any[] }>("/api/reflections"),
         apiFetch<any>("/api/config"),
+        apiFetch<{ items: CapitalTransferItem[] }>("/api/capital/transfers?page=1&page_size=50"),
       ]);
       setSummary(sum);
       setPoints(eq.points);
+      setChartTransfers(eq.transfers || []);
+      setTransfers(tr.items || []);
       setPositions(pos.items);
       setOrders(ord.items);
       setAlerts(al.items);
@@ -107,7 +120,7 @@ export function App() {
         if (msg.type === "decision_log") {
           setLogs((prev) => [msg.data, ...prev].slice(0, 100));
           loadAll();
-        } else if (msg.type === "engine_state" || msg.type === "alert") {
+        } else if (msg.type === "engine_state" || msg.type === "alert" || msg.type === "capital_transfer") {
           if (msg.type === "alert" && msg.data?.message) showToast(msg.data.message);
           loadAll();
         }
@@ -185,13 +198,22 @@ export function App() {
 
       <main className="content">
         {tab === "overview" && summary && (
-          <OverviewTab summary={summary} points={points} onAction={handleAction} />
+          <OverviewTab
+            summary={summary}
+            points={points}
+            transfers={chartTransfers}
+            onAction={handleAction}
+            onRefresh={loadAll}
+            onToast={showToast}
+          />
         )}
         {tab === "positions" && (
           <PositionsTab positions={positions} orders={orders} alerts={alerts} />
         )}
         {tab === "logs" && <LogsTab logs={logs} />}
-        {tab === "history" && <HistoryTab history={history} reflections={reflections} />}
+        {tab === "history" && (
+          <HistoryTab history={history} reflections={reflections} transfers={transfers} />
+        )}
         {tab === "settings" && config && (
           <SettingsTab config={config} onSaved={loadAll} onToast={showToast} />
         )}

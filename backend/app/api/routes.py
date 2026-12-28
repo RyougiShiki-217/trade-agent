@@ -37,9 +37,11 @@ from app.domain.enums import (
     OrderPurpose,
     StrategyStyle,
     ThesisStatus,
+    TransferType,
 )
 from app.domain.models import (
     D,
+    CapitalAccount,
     LLMConfig,
     LLMProviderSlot,
     RiskParams,
@@ -152,6 +154,9 @@ async def auth_me(user: str = Depends(require_auth)) -> dict[str, Any]:
 async def dashboard_summary(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
     orch = _orch(request)
     cfg = await orch.repo.get_config()
+    acc = await orch.repo.get_capital_account(cfg.execution_mode)
+    total_dep, total_wd = await orch.repo.get_transfer_totals(cfg.execution_mode)
+    has_act = await orch.repo.has_ledger_activity(cfg.execution_mode)
     broker = orch.current_broker_sync()
     bal = await broker.get_account_balance()
     open_positions = await broker.get_positions()
@@ -167,22 +172,23 @@ async def dashboard_summary(request: Request, _user: str = Depends(require_auth)
         open_positions, pending_entries, cfg.risk_params
     )
     eq = orch.risk_engine.compute_equity_state(
-        cfg.initial_principal_usdt, bal.realized_pnl, bal.unrealized_pnl, cfg.capital_mode
+        acc.principal_usdt,
+        bal.realized_pnl,
+        bal.unrealized_pnl,
+        cfg.capital_mode,
+        withdrawn_profit_usdt=acc.withdrawn_profit_usdt,
     )
-    hwm = max(cfg.hwm_equity_usdt, eq.active_equity_usdt)
+    nav = orch.risk_engine.compute_nav(eq.equity_total_usdt, acc.nav_shares)
+    twr_return_pct = float((nav - Decimal("1")) * Decimal("100"))
+    hwm = max(acc.hwm_equity_usdt, eq.active_equity_usdt)
     total_dd = (
         float((hwm - eq.active_equity_usdt) / hwm * Decimal("100"))
         if hwm > 0 and eq.active_equity_usdt < hwm
         else 0.0
     )
     daily_dd = (
-        float((cfg.day_start_equity_usdt - eq.active_equity_usdt) / cfg.day_start_equity_usdt * Decimal("100"))
-        if cfg.day_start_equity_usdt > 0 and eq.active_equity_usdt < cfg.day_start_equity_usdt
-        else 0.0
-    )
-    total_ret_pct = (
-        float((eq.equity_total_usdt - eq.principal_usdt) / eq.principal_usdt * Decimal("100"))
-        if eq.principal_usdt > 0
+        float((acc.day_start_equity_usdt - eq.active_equity_usdt) / acc.day_start_equity_usdt * Decimal("100"))
+        if acc.day_start_equity_usdt > 0 and eq.active_equity_usdt < acc.day_start_equity_usdt
         else 0.0
     )
     return {
@@ -202,7 +208,19 @@ async def dashboard_summary(request: Request, _user: str = Depends(require_auth)
         "sizing_base_usdt": round(float(eq.sizing_base_usdt), 2),
         "realized_pnl_usdt": round(float(eq.realized_pnl_usdt), 2),
         "unrealized_pnl_usdt": round(float(eq.unrealized_pnl_usdt), 2),
-        "total_return_pct": round(total_ret_pct, 2),
+        "total_return_pct": round(twr_return_pct, 2),
+        "nav": round(float(nav), 4),
+        "twr_return_pct": round(twr_return_pct, 2),
+        "withdrawn_profit_usdt": round(float(acc.withdrawn_profit_usdt), 2),
+        "total_deposited_usdt": round(float(total_dep), 2),
+        "total_withdrawn_usdt": round(float(total_wd), 2),
+        "net_contributed_usdt": round(float(eq.principal_usdt - acc.withdrawn_profit_usdt), 2),
+        "has_ledger_activity": has_act,
+        "exchange_wallet_balance_usdt": (
+            round(float(bal.exchange_wallet_balance), 2)
+            if bal.exchange_wallet_balance is not None
+            else None
+        ),
         "used_margin_usdt": round(float(bal.used_margin), 2),
         "available_balance_usdt": round(float(bal.available_balance), 2),
         "open_risk_usdt": round(float(open_risk), 2),
@@ -233,6 +251,9 @@ async def equity_history(
     days = days_map.get(range, 7)
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     snaps = await orch.repo.get_equity_history(cfg.execution_mode, since_iso=since)
+    transfers, _ = await orch.repo.list_capital_transfers(
+        cfg.execution_mode, since_iso=since, page_size=500
+    )
     return {
         "mode": cfg.execution_mode.value,
         "points": [
@@ -244,8 +265,22 @@ async def equity_history(
                 "hwm": round(float(s.hwm_usdt), 2),
                 "drawdown_pct": round(float(s.drawdown_pct), 2),
                 "open_risk": round(float(s.open_risk_usdt), 2),
+                "nav": round(float(s.nav), 4),
             }
             for s in snaps
+        ],
+        "transfers": [
+            {
+                "id": t.id,
+                "timestamp": t.created_at,
+                "type": t.transfer_type.value,
+                "source": t.source.value,
+                "amount_usdt": round(float(t.amount_usdt), 2),
+                "equity_after": round(float(t.equity_after), 2),
+                "nav_after": round(float(t.nav_after), 4),
+                "note": t.note,
+            }
+            for t in transfers
         ],
     }
 
@@ -504,7 +539,9 @@ async def control_manual_wake(request: Request, _user: str = Depends(require_aut
 
 # ── Configuration ────────────────────────────────────────────────────────────
 
-def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
+def _serialize_config_masked(
+    cfg: Any, box: SecretBox, *, has_ledger_activity: bool = False
+) -> dict[str, Any]:
     chief = cfg.llm_config.chief
     helper = cfg.llm_config.helper
     bn_key = box.decrypt(cfg.binance_api_key_enc) if cfg.binance_api_key_enc else ""
@@ -527,6 +564,7 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
         "strategy_style": cfg.strategy_style.value,
         "strategy_presets": serialize_strategy_presets(),
         "initial_principal_usdt": float(cfg.initial_principal_usdt),
+        "has_ledger_activity": has_ledger_activity,
         "whitelist_symbols": cfg.whitelist_symbols,
         "risk_params": cfg.risk_params.to_dict(),
         "agy_cli_detected": bool(resolved_agy),
@@ -583,8 +621,10 @@ async def agy_status(
 
 @router.get("/api/config")
 async def get_config(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
-    cfg = await _orch(request).repo.get_config()
-    return _serialize_config_masked(cfg, _box(request))
+    orch = _orch(request)
+    cfg = await orch.repo.get_config()
+    has_act = await orch.repo.has_ledger_activity(cfg.execution_mode)
+    return _serialize_config_masked(cfg, _box(request), has_ledger_activity=has_act)
 
 
 class LLMSlotUpdate(BaseModel):
@@ -636,7 +676,26 @@ async def update_config(
     if body.capital_mode is not None:
         updates["capital_mode"] = CapitalMode(body.capital_mode)
     if body.initial_principal_usdt is not None:
-        updates["initial_principal_usdt"] = D(body.initial_principal_usdt)
+        new_p = D(body.initial_principal_usdt)
+        if new_p != cfg.initial_principal_usdt:
+            if await orch.repo.has_ledger_activity(cfg.execution_mode):
+                raise HTTPException(
+                    status_code=400,
+                    detail="当前模式已有交易或划转记录，请使用总览页的「入金 / 出金」功能调整资金",
+                )
+            today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            updates["initial_principal_usdt"] = new_p
+            updates["hwm_equity_usdt"] = new_p
+            updates["day_start_equity_usdt"] = new_p
+            updates["day_start_date_utc"] = today_utc
+            cur_acc = await orch.repo.get_capital_account(cfg.execution_mode)
+            cur_acc.principal_usdt = new_p
+            cur_acc.withdrawn_profit_usdt = Decimal("0")
+            cur_acc.nav_shares = new_p
+            cur_acc.hwm_equity_usdt = new_p
+            cur_acc.day_start_equity_usdt = new_p
+            cur_acc.day_start_date_utc = today_utc
+            await orch.repo.upsert_capital_account(cur_acc, mirror_to_config=False)
     if body.whitelist_symbols is not None:
         cleaned = [s.upper().strip() for s in body.whitelist_symbols if s.strip()]
         if not cleaned:
@@ -701,7 +760,8 @@ async def update_config(
 
     new_cfg = await orch.repo.update_config(**updates)
     await orch.apply_network_config()
-    return _serialize_config_masked(new_cfg, box)
+    has_act = await orch.repo.has_ledger_activity(new_cfg.execution_mode)
+    return _serialize_config_masked(new_cfg, box, has_ledger_activity=has_act)
 
 
 class SwitchModeBody(BaseModel):
@@ -874,6 +934,111 @@ async def paper_reset(
 ) -> dict[str, Any]:
     p0 = D(body.principal_usdt) if body.principal_usdt is not None else None
     return await _orch(request).reset_paper(p0)
+
+
+# ── Capital Transfers & Binance Sync ─────────────────────────────────────────
+
+class CapitalTransferBody(BaseModel):
+    type: Literal["DEPOSIT", "WITHDRAW"]
+    amount_usdt: float = Field(gt=0)
+    note: str = Field(default="", max_length=200)
+
+
+@router.get("/api/capital/status")
+async def capital_status(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    return await _orch(request).get_capital_status(refresh_exchange=True)
+
+
+@router.post("/api/capital/transfer")
+async def capital_transfer(
+    body: CapitalTransferBody, request: Request, _user: str = Depends(require_auth)
+) -> dict[str, Any]:
+    try:
+        tr = await _orch(request).record_capital_transfer(
+            TransferType(body.type),
+            D(body.amount_usdt),
+            note=body.note,
+        )
+        return {
+            "ok": True,
+            "transfer": {
+                "id": tr.id,
+                "mode": tr.mode.value,
+                "type": tr.transfer_type.value,
+                "source": tr.source.value,
+                "exchange_tran_id": tr.exchange_tran_id,
+                "amount_usdt": round(float(tr.amount_usdt), 2),
+                "from_profit_usdt": round(float(tr.from_profit_usdt), 2),
+                "from_principal_usdt": round(float(tr.from_principal_usdt), 2),
+                "principal_before": round(float(tr.principal_before), 2),
+                "principal_after": round(float(tr.principal_after), 2),
+                "equity_before": round(float(tr.equity_before), 2),
+                "equity_after": round(float(tr.equity_after), 2),
+                "nav_before": round(float(tr.nav_before), 4),
+                "nav_after": round(float(tr.nav_after), 4),
+                "note": tr.note,
+                "created_at": tr.created_at,
+            },
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/capital/sync-binance")
+async def capital_sync_binance(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    try:
+        return await _orch(request).sync_live_transfers(raise_on_error=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/capital/init-from-binance")
+async def capital_init_from_binance(
+    request: Request, _user: str = Depends(require_auth)
+) -> dict[str, Any]:
+    try:
+        return await _orch(request).init_live_principal_from_binance()
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/api/capital/transfers")
+async def capital_transfers(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    orch = _orch(request)
+    cfg = await orch.repo.get_config()
+    items, total = await orch.repo.list_capital_transfers(
+        cfg.execution_mode, page=page, page_size=page_size
+    )
+    return {
+        "total": total,
+        "page": page,
+        "items": [
+            {
+                "id": t.id,
+                "mode": t.mode.value,
+                "type": t.transfer_type.value,
+                "source": t.source.value,
+                "exchange_tran_id": t.exchange_tran_id,
+                "amount_usdt": round(float(t.amount_usdt), 2),
+                "from_profit_usdt": round(float(t.from_profit_usdt), 2),
+                "from_principal_usdt": round(float(t.from_principal_usdt), 2),
+                "principal_before": round(float(t.principal_before), 2),
+                "principal_after": round(float(t.principal_after), 2),
+                "equity_before": round(float(t.equity_before), 2),
+                "equity_after": round(float(t.equity_after), 2),
+                "nav_before": round(float(t.nav_before), 4),
+                "nav_after": round(float(t.nav_after), 4),
+                "note": t.note,
+                "created_at": t.created_at,
+            }
+            for t in items
+        ],
+    }
 
 
 # ── WebSocket Stream ─────────────────────────────────────────────────────────

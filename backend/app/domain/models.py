@@ -26,6 +26,8 @@ from app.domain.enums import (
     Side,
     StrategyStyle,
     ThesisStatus,
+    TransferSource,
+    TransferType,
 )
 
 
@@ -404,6 +406,7 @@ class AccountBalance:
     realized_pnl: Decimal = Decimal("0")
     fees_paid: Decimal = Decimal("0")
     funding_paid: Decimal = Decimal("0")
+    exchange_wallet_balance: Decimal | None = None
 
 
 @dataclass
@@ -416,6 +419,40 @@ class EquityState:
     active_equity_usdt: Decimal
     sizing_base_usdt: Decimal
     capital_mode: CapitalMode
+    withdrawn_profit_usdt: Decimal = Decimal("0")
+
+
+@dataclass
+class CapitalAccount:
+    mode: ExecutionMode
+    principal_usdt: Decimal
+    withdrawn_profit_usdt: Decimal = Decimal("0")
+    nav_shares: Decimal = Decimal("1000")
+    hwm_equity_usdt: Decimal = Decimal("1000")
+    day_start_equity_usdt: Decimal = Decimal("1000")
+    day_start_date_utc: str = ""
+    last_transfer_sync_ms: int | None = None
+    updated_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass
+class CapitalTransfer:
+    id: str
+    mode: ExecutionMode
+    transfer_type: TransferType
+    source: TransferSource
+    exchange_tran_id: str | None
+    amount_usdt: Decimal
+    from_profit_usdt: Decimal
+    from_principal_usdt: Decimal
+    principal_before: Decimal
+    principal_after: Decimal
+    equity_before: Decimal
+    equity_after: Decimal
+    nav_before: Decimal
+    nav_after: Decimal
+    note: str = ""
+    created_at: str = field(default_factory=utc_now_iso)
 
 
 @dataclass
@@ -527,6 +564,7 @@ class EquitySnapshot:
     drawdown_pct: Decimal
     total_fees_usdt: Decimal = Decimal("0")
     total_funding_usdt: Decimal = Decimal("0")
+    nav: Decimal = Decimal("1")
     id: int | None = None
 
 

@@ -121,11 +121,11 @@ class PaperBroker:
         return self._entry_fill_price(symbol, close_side, slippage)
 
     async def get_account_balance(self) -> AccountBalance:
-        cfg = await self.repo.get_config()
+        acc = await self.repo.get_capital_account(ExecutionMode.PAPER)
         realized, unrealized, fees, funding = await self.repo.get_aggregate_pnl(ExecutionMode.PAPER)
         open_positions = await self.repo.list_open_positions(ExecutionMode.PAPER)
         used_margin = sum((p.margin_used_usdt for p in open_positions), Decimal("0"))
-        wallet = cfg.initial_principal_usdt + realized
+        wallet = acc.principal_usdt + (realized - acc.withdrawn_profit_usdt)
         available = max(Decimal("0"), wallet - used_margin)
         return AccountBalance(
             total_wallet_balance=wallet,

@@ -44,7 +44,7 @@ backend/app/
     models.py                    # D() 安全 Decimal 转换、quantize_step/tick、SymbolRules、核心领域模型
     schemas.py                   # Pydantic v2 强校验结构（AI 决策 / 快讯摘要 / 复盘输出）
   db/
-    database.py                  # aiosqlite WAL 连接（PRAGMA foreign_keys=ON）与 8 张表 SCHEMA_SQL
+    database.py                  # aiosqlite WAL 连接（PRAGMA foreign_keys=ON）与 10 张表 SCHEMA_SQL
     repositories.py              # 全部表结构化异步 CRUD、90 天清理、模拟盘重置
   risk/
     risk_engine.py               # 确定性硬风控引擎（Rule 0 ~ Rule 6，AI 绝对不可绕过）
@@ -85,6 +85,7 @@ backend/tests/
   test_phase3_5_agent_and_live.py      # 调度锁、TraderAgent 闭环、实盘回滚与先挂后撤、对账容灾
   test_phase4_api_e2e.py         # FastAPI + JWT + WS + Kill Switch + SPA 端到端链路
   test_agy_cli_provider.py       # agy_cli 免 Key 无头模式、旧参数回退与 test-llm 测试
+  test_capital_transfers.py      # 出入金账本、NAV/TWR 零稀释、Rule 6 缩放、币安 TRANSFER 幂等同步与模式隔离
 ```
 
 ---

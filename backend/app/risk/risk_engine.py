@@ -17,6 +17,7 @@ from app.domain.enums import (
     OrderPurpose,
     OrderSide,
     Side,
+    TransferType,
 )
 from app.domain.models import (
     D,
@@ -50,20 +51,23 @@ class RiskEngine:
         realized_pnl_usdt: Decimal,
         unrealized_pnl_usdt: Decimal,
         capital_mode: CapitalMode,
+        withdrawn_profit_usdt: Decimal = Decimal("0"),
     ) -> EquityState:
         p0 = D(principal_usdt)
         realized = D(realized_pnl_usdt)
+        withdrawn_profit = D(withdrawn_profit_usdt)
+        retained_realized = realized - withdrawn_profit
         unrealized = D(unrealized_pnl_usdt)
-        equity_total = p0 + realized + unrealized
+        equity_total = p0 + retained_realized + unrealized
 
         if capital_mode == CapitalMode.SIMPLE:
-            locked_profit = max(Decimal("0"), realized)
+            locked_profit = max(Decimal("0"), retained_realized)
             active_equity = equity_total - locked_profit
-            sizing_base = p0 + min(Decimal("0"), realized) + min(Decimal("0"), unrealized)
+            sizing_base = p0 + min(Decimal("0"), retained_realized) + min(Decimal("0"), unrealized)
         else:
             locked_profit = Decimal("0")
             active_equity = equity_total
-            sizing_base = p0 + realized + min(Decimal("0"), unrealized)
+            sizing_base = p0 + retained_realized + min(Decimal("0"), unrealized)
 
         sizing_base = max(Decimal("0"), sizing_base)
         return EquityState(
@@ -75,7 +79,119 @@ class RiskEngine:
             active_equity_usdt=active_equity,
             sizing_base_usdt=sizing_base,
             capital_mode=capital_mode,
+            withdrawn_profit_usdt=withdrawn_profit,
         )
+
+    @staticmethod
+    def compute_nav(equity_total: Decimal, nav_shares: Decimal) -> Decimal:
+        """Compute fund-share NAV (1.0000 baseline); strictly Decimal."""
+        shares = D(nav_shares)
+        if shares > Decimal("0"):
+            return max(Decimal("0"), D(equity_total) / shares)
+        return Decimal("1")
+
+    @classmethod
+    def apply_transfer_accounting(
+        cls,
+        *,
+        transfer_type: TransferType,
+        amount_usdt: Decimal,
+        principal_usdt: Decimal,
+        withdrawn_profit_usdt: Decimal,
+        realized_pnl_usdt: Decimal,
+        unrealized_pnl_usdt: Decimal,
+        capital_mode: CapitalMode,
+        nav_shares: Decimal,
+        hwm_equity_usdt: Decimal,
+        day_start_equity_usdt: Decimal,
+        day_start_date_utc: str,
+        today_utc: str,
+    ) -> dict[str, Decimal | str]:
+        """Compute exact post-transfer principal, profit split, NAV shares, and scaled Rule 6 baselines."""
+        amt = D(amount_usdt)
+        p_before = D(principal_usdt)
+        wp_before = D(withdrawn_profit_usdt)
+        realized = D(realized_pnl_usdt)
+        unrealized = D(unrealized_pnl_usdt)
+        shares_before = D(nav_shares)
+
+        eq_before = cls.compute_equity_state(
+            p_before, realized, unrealized, capital_mode, wp_before
+        )
+        nav_before = (
+            cls.compute_nav(eq_before.equity_total_usdt, shares_before)
+            if eq_before.equity_total_usdt > Decimal("0") and shares_before > Decimal("0")
+            else Decimal("1")
+        )
+
+        if transfer_type == TransferType.DEPOSIT:
+            from_profit = Decimal("0")
+            from_principal = Decimal("0")
+            p_after = p_before + amt
+            wp_after = wp_before
+            cashflow = amt
+        else:
+            retained_profit_avail = max(Decimal("0"), realized - wp_before)
+            from_profit = min(amt, retained_profit_avail)
+            from_principal = amt - from_profit
+            wp_after = wp_before + from_profit
+            p_after = p_before - from_principal
+            cashflow = -amt
+
+        eq_after = cls.compute_equity_state(
+            p_after, realized, unrealized, capital_mode, wp_after
+        )
+
+        if (
+            eq_before.equity_total_usdt > Decimal("0")
+            and shares_before > Decimal("0")
+            and nav_before > Decimal("0")
+        ):
+            nav_shares_after = shares_before + (cashflow / nav_before)
+            if nav_shares_after <= Decimal("0"):
+                nav_shares_after = max(Decimal("0"), eq_after.equity_total_usdt)
+        else:
+            nav_before = Decimal("1")
+            nav_shares_after = max(Decimal("0"), eq_after.equity_total_usdt)
+
+        nav_after = (
+            cls.compute_nav(eq_after.equity_total_usdt, nav_shares_after)
+            if nav_shares_after > Decimal("0")
+            else Decimal("1")
+        )
+
+        # Rule 6 proportional drawdown baseline scaling (NAV-consistent)
+        base_day_start = (
+            eq_before.active_equity_usdt
+            if day_start_date_utc != today_utc
+            else D(day_start_equity_usdt)
+        )
+        base_hwm = max(D(hwm_equity_usdt), eq_before.active_equity_usdt)
+        if eq_before.active_equity_usdt > Decimal("0") and eq_after.active_equity_usdt > Decimal("0"):
+            scale = eq_after.active_equity_usdt / eq_before.active_equity_usdt
+            hwm_after = base_hwm * scale
+            day_start_after = base_day_start * scale
+        else:
+            hwm_after = max(Decimal("0"), eq_after.active_equity_usdt)
+            day_start_after = max(Decimal("0"), eq_after.active_equity_usdt)
+
+        return {
+            "from_profit": from_profit,
+            "from_principal": from_principal,
+            "principal_before": p_before,
+            "principal_after": p_after,
+            "withdrawn_profit_after": wp_after,
+            "equity_before": eq_before.equity_total_usdt,
+            "equity_after": eq_after.equity_total_usdt,
+            "active_equity_before": eq_before.active_equity_usdt,
+            "active_equity_after": eq_after.active_equity_usdt,
+            "nav_before": nav_before,
+            "nav_after": nav_after,
+            "nav_shares_after": nav_shares_after,
+            "hwm_after": hwm_after,
+            "day_start_after": day_start_after,
+            "day_start_date_utc": today_utc,
+        }
 
     # ── Liquidation & Open Risk Math ─────────────────────────────────────────
 

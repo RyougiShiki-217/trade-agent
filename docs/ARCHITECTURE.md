@@ -302,6 +302,8 @@ $$E_{\text{current}} = P_0 + \text{PnL}_{\text{realized}} + \text{PnL}_{\text{un
 $$E_{\text{base}} = P_0 + \text{PnL}_{\text{realized}} + \min(0, \text{PnL}_{\text{unrealized}})$$
 
 > 设计意图：下单风险基数 $E_{\text{base}}$ 采纳“**不把未落袋浮盈提前放大加杠杆，但立即承认浮亏缩减仓位**”的保守机构准则，杜绝单边行情浮盈滚动满仓后一次急回调吞噬本金。
+>
+> **出入金与利润提取**：系统通过 `capital_accounts`（双模式隔离）维护有效本金池 $P$、累计已提取利润 $W_p$ 与基金份额 `nav_shares`。记留存已实现盈亏 $R_{\text{net}} = \text{PnL}_{\text{realized}} - W_p$，则 $E_{\text{current}} = P + R_{\text{net}} + \text{PnL}_{\text{unrealized}}$。出金时优先扣减可提留存利润 $\min(\Delta, \max(0, R_{\text{net}}))$，不足部分扣减本金池 $P$；在 `SIMPLE` 模式下仅提取锁定利润不会改变本金池与 `active_equity`。同时按划转前净值 $\text{NAV}$ 申购/赎回份额，确保时间加权收益率 $\text{TWR\%} = (\text{NAV} - 1)\times 100\%$ 不受出入金稀释。
 
 - **单利锁利模式 (`SIMPLE`)**：
 
@@ -384,6 +386,7 @@ $$\sum_i R_{\text{open}, i} + R_{\text{new}} \le r_{\text{portfolio}} \times E_{
    $$\frac{\text{HWM} - E_{\text{current}}}{\text{HWM}} \ge d_{\text{max}} \quad (\text{默认 } d_{\text{max}} = 25.0\%)$$
 
    立即触发 `emergency_close_all()`：撤销全部挂单、市价全平所有持仓、锁死引擎状态为 `HALTED_CIRCUIT_BREAKER` 并等待人工干预重置。
+3. **出入金基线等比例缩放（NAV 口径）**：当划转导致 `active_equity` 从 $E_{\text{before}}$ 变为 $E_{\text{after}}$（且均大于 0）时，先对齐 UTC 零点再按 $\text{scale} = E_{\text{after}} / E_{\text{before}}$ 等比例缩放 `hwm_equity_usdt` 与 `day_start_equity_usdt`，使出入金瞬间总回撤%与当日回撤%严格不变（防止入金稀释亏损逃避止损，也杜绝大额出金误触发熔断）。
 
 ### 6.1 原子 Bracket 下单与失败回滚时序
 
@@ -477,7 +480,7 @@ PRAGMA foreign_keys = ON;
 PRAGMA cache_size = -16000;
 ```
 
-### 8.1 完整 DDL（8 张核心表）
+### 8.1 完整 DDL（10 张核心表）
 
 ```sql
 -- 1. 系统运行配置表 (含加密存储的 API 密钥、风控阈值、模型路由、运行模式)
@@ -527,9 +530,46 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
     hwm_usdt REAL NOT NULL,
     drawdown_pct REAL NOT NULL,
     total_fees_usdt REAL NOT NULL DEFAULT 0.0,
-    total_funding_usdt REAL NOT NULL DEFAULT 0.0
+    total_funding_usdt REAL NOT NULL DEFAULT 0.0,
+    nav REAL NOT NULL DEFAULT 1.0
 );
 CREATE INDEX IF NOT EXISTS idx_equity_ts ON equity_snapshots(mode, timestamp DESC);
+
+-- 2b. 双模式独立资金账户表 (本金池、已提利润、基金份额、回撤基线与币安同步水位)
+CREATE TABLE IF NOT EXISTS capital_accounts (
+    mode TEXT PRIMARY KEY,                                 -- 'PAPER' | 'LIVE'
+    principal_usdt REAL NOT NULL DEFAULT 1000.0,
+    withdrawn_profit_usdt REAL NOT NULL DEFAULT 0.0,
+    nav_shares REAL NOT NULL DEFAULT 1000.0,
+    hwm_equity_usdt REAL NOT NULL DEFAULT 1000.0,
+    day_start_equity_usdt REAL NOT NULL DEFAULT 1000.0,
+    day_start_date_utc TEXT NOT NULL,
+    last_transfer_sync_ms INTEGER,
+    updated_at TEXT NOT NULL
+);
+
+-- 2c. 只追加的出入金流水审计表 (币安 TRANSFER 自动同步按 tranId 幂等防重)
+CREATE TABLE IF NOT EXISTS capital_transfers (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,                                    -- 'PAPER' | 'LIVE'
+    transfer_type TEXT NOT NULL,                           -- 'DEPOSIT' | 'WITHDRAW'
+    source TEXT NOT NULL DEFAULT 'MANUAL',                 -- 'MANUAL' | 'BINANCE_SYNC'
+    exchange_tran_id TEXT,
+    amount_usdt REAL NOT NULL,
+    from_profit_usdt REAL NOT NULL DEFAULT 0.0,
+    from_principal_usdt REAL NOT NULL DEFAULT 0.0,
+    principal_before REAL NOT NULL,
+    principal_after REAL NOT NULL,
+    equity_before REAL NOT NULL,
+    equity_after REAL NOT NULL,
+    nav_before REAL NOT NULL DEFAULT 1.0,
+    nav_after REAL NOT NULL DEFAULT 1.0,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transfers_mode_ts ON capital_transfers(mode, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_mode_tran_id
+    ON capital_transfers(mode, exchange_tran_id) WHERE exchange_tran_id IS NOT NULL;
 
 -- 3. 活跃与历史交易剧本表 (ActiveTradeThesis)
 CREATE TABLE IF NOT EXISTS trade_theses (
@@ -712,7 +752,12 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 | `POST` | `/api/config/test-llm` | 一键测试指定角色（Chief / Helper）大模型连通性与结构化 JSON 输出 |
 | `POST` | `/api/config/test-binance` | 一键测试币安 `MAINNET`/`DEMO` 与 CCXT 代理连通性（可选校验 Key 鉴权与 USDT 可用余额） |
 | `POST` | `/api/config/switch-mode` | 在 `PAPER` 与 `LIVE` 之间切换（强制要求无未处理异常并重新执行启动对账） |
-| `POST` | `/api/paper/reset` | 模拟盘一键重置虚拟本金与账本 |
+| `POST` | `/api/paper/reset` | 模拟盘一键重置虚拟本金与账本（不影响 `LIVE` 资金账户） |
+| `GET` | `/api/capital/status` | 查询当前模式资金概览、NAV/TWR%、最大可提金额及实盘币安实时余额 |
+| `POST` | `/api/capital/transfer` | 登记手动入金/出金（含反向冲正，与 AI 决策锁互斥） |
+| `POST` | `/api/capital/sync-binance` | 立即从币安 `/fapi/v1/income` (`TRANSFER`) 幂等同步实盘 USDT 出入金 |
+| `POST` | `/api/capital/init-from-binance` | 实盘空账本一键对齐币安合约钱包余额并锚定同步水位 |
+| `GET` | `/api/capital/transfers?page=1` | 分页查询当前模式的资金划转流水 |
 | `WS` | `/ws/stream` | 实时向前端推送：引擎状态、实时持仓浮盈亏、最新日志条目、风控告警（带 JWT 鉴权） |
 
 ### 9.3 轻量级 Web 管理后台 5 个核心视图

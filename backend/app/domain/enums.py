@@ -138,3 +138,13 @@ class DrawdownStatus(str, Enum):
     NORMAL = "NORMAL"
     COOLDOWN_DAILY_LOSS = "COOLDOWN_DAILY_LOSS"
     HALTED_CIRCUIT_BREAKER = "HALTED_CIRCUIT_BREAKER"
+
+
+class TransferType(str, Enum):
+    DEPOSIT = "DEPOSIT"
+    WITHDRAW = "WITHDRAW"
+
+
+class TransferSource(str, Enum):
+    MANUAL = "MANUAL"
+    BINANCE_SYNC = "BINANCE_SYNC"

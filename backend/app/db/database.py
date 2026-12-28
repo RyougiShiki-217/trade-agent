@@ -50,9 +50,44 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
     hwm_usdt REAL NOT NULL,
     drawdown_pct REAL NOT NULL,
     total_fees_usdt REAL NOT NULL DEFAULT 0.0,
-    total_funding_usdt REAL NOT NULL DEFAULT 0.0
+    total_funding_usdt REAL NOT NULL DEFAULT 0.0,
+    nav REAL NOT NULL DEFAULT 1.0
 );
 CREATE INDEX IF NOT EXISTS idx_equity_ts ON equity_snapshots(mode, timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS capital_accounts (
+    mode TEXT PRIMARY KEY,
+    principal_usdt REAL NOT NULL DEFAULT 1000.0,
+    withdrawn_profit_usdt REAL NOT NULL DEFAULT 0.0,
+    nav_shares REAL NOT NULL DEFAULT 1000.0,
+    hwm_equity_usdt REAL NOT NULL DEFAULT 1000.0,
+    day_start_equity_usdt REAL NOT NULL DEFAULT 1000.0,
+    day_start_date_utc TEXT NOT NULL,
+    last_transfer_sync_ms INTEGER,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS capital_transfers (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    transfer_type TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'MANUAL',
+    exchange_tran_id TEXT,
+    amount_usdt REAL NOT NULL,
+    from_profit_usdt REAL NOT NULL DEFAULT 0.0,
+    from_principal_usdt REAL NOT NULL DEFAULT 0.0,
+    principal_before REAL NOT NULL,
+    principal_after REAL NOT NULL,
+    equity_before REAL NOT NULL,
+    equity_after REAL NOT NULL,
+    nav_before REAL NOT NULL DEFAULT 1.0,
+    nav_after REAL NOT NULL DEFAULT 1.0,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transfers_mode_ts ON capital_transfers(mode, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_mode_tran_id
+    ON capital_transfers(mode, exchange_tran_id) WHERE exchange_tran_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS trade_theses (
     id TEXT PRIMARY KEY,
@@ -217,6 +252,7 @@ class Database:
         await self._conn.executescript(SCHEMA_SQL)
         await self._migrate_schema()
         await self._seed_default_config()
+        await self._seed_capital_accounts()
         await self._conn.commit()
 
     async def _migrate_schema(self) -> None:
@@ -245,6 +281,38 @@ class Database:
             await self.conn.execute("ALTER TABLE orders ADD COLUMN leverage INTEGER;")
         if "initial_risk_usdt" not in ord_cols:
             await self.conn.execute("ALTER TABLE orders ADD COLUMN initial_risk_usdt REAL;")
+
+        cur_eq = await self.conn.execute("PRAGMA table_info(equity_snapshots);")
+        eq_cols = {str(r[1]) for r in await cur_eq.fetchall()}
+        if "nav" not in eq_cols:
+            await self.conn.execute(
+                "ALTER TABLE equity_snapshots ADD COLUMN nav REAL NOT NULL DEFAULT 1.0;"
+            )
+
+    async def _seed_capital_accounts(self) -> None:
+        cur = await self.conn.execute(
+            "SELECT initial_principal_usdt, hwm_equity_usdt, day_start_equity_usdt, "
+            "day_start_date_utc, updated_at FROM system_config WHERE id = 1"
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return
+        p0 = float(row[0])
+        hwm = float(row[1])
+        day_start = float(row[2])
+        day_date = str(row[3])
+        updated_at = str(row[4])
+        for mode in ("PAPER", "LIVE"):
+            await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO capital_accounts (
+                    mode, principal_usdt, withdrawn_profit_usdt, nav_shares,
+                    hwm_equity_usdt, day_start_equity_usdt, day_start_date_utc,
+                    last_transfer_sync_ms, updated_at
+                ) VALUES (?, ?, 0.0, ?, ?, ?, ?, NULL, ?)
+                """,
+                (mode, p0, p0, hwm, day_start, day_date, updated_at),
+            )
 
     async def _seed_default_config(self) -> None:
         cur = await self.conn.execute("SELECT id FROM system_config WHERE id = 1")

@@ -23,9 +23,13 @@ from app.domain.enums import (
     Side,
     StrategyStyle,
     ThesisStatus,
+    TransferSource,
+    TransferType,
 )
 from app.domain.models import (
     D,
+    CapitalAccount,
+    CapitalTransfer,
     EquitySnapshot,
     LLMConfig,
     Order,
@@ -127,8 +131,283 @@ class Repository:
         values.append(utc_now_iso())
         sql = f"UPDATE system_config SET {', '.join(assignments)} WHERE id = 1"
         await self.db.conn.execute(sql, tuple(values))
+        # Keep active mode's capital_accounts row in sync when capital fields are updated directly
+        if "execution_mode" not in fields:
+            cap_fields = {
+                "initial_principal_usdt",
+                "hwm_equity_usdt",
+                "day_start_equity_usdt",
+                "day_start_date_utc",
+            }
+            if cap_fields.intersection(fields.keys()):
+                cur_m = await self.db.conn.execute(
+                    "SELECT execution_mode FROM system_config WHERE id = 1"
+                )
+                row_m = await cur_m.fetchone()
+                if row_m is not None:
+                    active_mode = ExecutionMode(row_m[0])
+                    cap_sets: list[str] = []
+                    cap_vals: list[Any] = []
+                    if "initial_principal_usdt" in fields:
+                        p_val = float(D(fields["initial_principal_usdt"]))
+                        cap_sets.append("principal_usdt = ?")
+                        cap_vals.append(p_val)
+                        if not await self._has_ledger_activity_uncommitted(active_mode):
+                            cap_sets.append("nav_shares = ?")
+                            cap_vals.append(p_val)
+                    if "hwm_equity_usdt" in fields:
+                        cap_sets.append("hwm_equity_usdt = ?")
+                        cap_vals.append(float(D(fields["hwm_equity_usdt"])))
+                    if "day_start_equity_usdt" in fields:
+                        cap_sets.append("day_start_equity_usdt = ?")
+                        cap_vals.append(float(D(fields["day_start_equity_usdt"])))
+                    if "day_start_date_utc" in fields:
+                        cap_sets.append("day_start_date_utc = ?")
+                        cap_vals.append(fields["day_start_date_utc"])
+                    if cap_sets:
+                        cap_sets.append("updated_at = ?")
+                        cap_vals.append(utc_now_iso())
+                        cap_vals.append(active_mode.value)
+                        await self.db.conn.execute(
+                            f"UPDATE capital_accounts SET {', '.join(cap_sets)} WHERE mode = ?",
+                            tuple(cap_vals),
+                        )
         await self.db.conn.commit()
         return await self.get_config()
+
+    async def _has_ledger_activity_uncommitted(self, mode: ExecutionMode) -> bool:
+        cur1 = await self.db.conn.execute(
+            "SELECT 1 FROM positions WHERE mode = ? LIMIT 1", (mode.value,)
+        )
+        if await cur1.fetchone() is not None:
+            return True
+        cur2 = await self.db.conn.execute(
+            "SELECT 1 FROM capital_transfers WHERE mode = ? LIMIT 1", (mode.value,)
+        )
+        return await cur2.fetchone() is not None
+
+    async def has_ledger_activity(self, mode: ExecutionMode) -> bool:
+        """Return True if any position or capital transfer exists for the given mode."""
+        return await self._has_ledger_activity_uncommitted(mode)
+
+    # ── capital_accounts ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def _row_to_capital_account(r: Any) -> CapitalAccount:
+        return CapitalAccount(
+            mode=ExecutionMode(r["mode"]),
+            principal_usdt=D(r["principal_usdt"]),
+            withdrawn_profit_usdt=D(r["withdrawn_profit_usdt"]),
+            nav_shares=D(r["nav_shares"]),
+            hwm_equity_usdt=D(r["hwm_equity_usdt"]),
+            day_start_equity_usdt=D(r["day_start_equity_usdt"]),
+            day_start_date_utc=str(r["day_start_date_utc"]),
+            last_transfer_sync_ms=(
+                int(r["last_transfer_sync_ms"]) if r["last_transfer_sync_ms"] is not None else None
+            ),
+            updated_at=str(r["updated_at"]),
+        )
+
+    async def get_capital_account(self, mode: ExecutionMode) -> CapitalAccount:
+        cur = await self.db.conn.execute(
+            "SELECT * FROM capital_accounts WHERE mode = ?", (mode.value,)
+        )
+        row = await cur.fetchone()
+        if row is not None:
+            return self._row_to_capital_account(row)
+        cfg = await self.get_config()
+        acc = CapitalAccount(
+            mode=mode,
+            principal_usdt=cfg.initial_principal_usdt,
+            withdrawn_profit_usdt=Decimal("0"),
+            nav_shares=cfg.initial_principal_usdt,
+            hwm_equity_usdt=cfg.hwm_equity_usdt,
+            day_start_equity_usdt=cfg.day_start_equity_usdt,
+            day_start_date_utc=cfg.day_start_date_utc,
+            last_transfer_sync_ms=None,
+            updated_at=utc_now_iso(),
+        )
+        return await self.upsert_capital_account(acc, mirror_to_config=False)
+
+    async def upsert_capital_account(
+        self, acc: CapitalAccount, *, mirror_to_config: bool = True
+    ) -> CapitalAccount:
+        acc.updated_at = utc_now_iso()
+        await self.db.conn.execute(
+            """
+            INSERT INTO capital_accounts (
+                mode, principal_usdt, withdrawn_profit_usdt, nav_shares,
+                hwm_equity_usdt, day_start_equity_usdt, day_start_date_utc,
+                last_transfer_sync_ms, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(mode) DO UPDATE SET
+                principal_usdt = excluded.principal_usdt,
+                withdrawn_profit_usdt = excluded.withdrawn_profit_usdt,
+                nav_shares = excluded.nav_shares,
+                hwm_equity_usdt = excluded.hwm_equity_usdt,
+                day_start_equity_usdt = excluded.day_start_equity_usdt,
+                day_start_date_utc = excluded.day_start_date_utc,
+                last_transfer_sync_ms = excluded.last_transfer_sync_ms,
+                updated_at = excluded.updated_at
+            """,
+            (
+                acc.mode.value,
+                float(D(acc.principal_usdt)),
+                float(D(acc.withdrawn_profit_usdt)),
+                float(D(acc.nav_shares)),
+                float(D(acc.hwm_equity_usdt)),
+                float(D(acc.day_start_equity_usdt)),
+                acc.day_start_date_utc,
+                int(acc.last_transfer_sync_ms) if acc.last_transfer_sync_ms is not None else None,
+                acc.updated_at,
+            ),
+        )
+        if mirror_to_config:
+            cur_m = await self.db.conn.execute(
+                "SELECT execution_mode FROM system_config WHERE id = 1"
+            )
+            row_m = await cur_m.fetchone()
+            if row_m is not None and str(row_m[0]) == acc.mode.value:
+                await self.db.conn.execute(
+                    """
+                    UPDATE system_config SET
+                        initial_principal_usdt = ?,
+                        hwm_equity_usdt = ?,
+                        day_start_equity_usdt = ?,
+                        day_start_date_utc = ?,
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (
+                        float(D(acc.principal_usdt)),
+                        float(D(acc.hwm_equity_usdt)),
+                        float(D(acc.day_start_equity_usdt)),
+                        acc.day_start_date_utc,
+                        acc.updated_at,
+                    ),
+                )
+        await self.db.conn.commit()
+        return acc
+
+    # ── capital_transfers ────────────────────────────────────────────────────
+
+    @staticmethod
+    def _row_to_capital_transfer(r: Any) -> CapitalTransfer:
+        return CapitalTransfer(
+            id=r["id"],
+            mode=ExecutionMode(r["mode"]),
+            transfer_type=TransferType(r["transfer_type"]),
+            source=TransferSource(r["source"]),
+            exchange_tran_id=r["exchange_tran_id"],
+            amount_usdt=D(r["amount_usdt"]),
+            from_profit_usdt=D(r["from_profit_usdt"]),
+            from_principal_usdt=D(r["from_principal_usdt"]),
+            principal_before=D(r["principal_before"]),
+            principal_after=D(r["principal_after"]),
+            equity_before=D(r["equity_before"]),
+            equity_after=D(r["equity_after"]),
+            nav_before=D(r["nav_before"]),
+            nav_after=D(r["nav_after"]),
+            note=str(r["note"] or ""),
+            created_at=str(r["created_at"]),
+        )
+
+    async def insert_capital_transfer(self, t: CapitalTransfer) -> None:
+        await self.db.conn.execute(
+            """
+            INSERT INTO capital_transfers (
+                id, mode, transfer_type, source, exchange_tran_id,
+                amount_usdt, from_profit_usdt, from_principal_usdt,
+                principal_before, principal_after,
+                equity_before, equity_after, nav_before, nav_after,
+                note, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                t.id,
+                t.mode.value,
+                t.transfer_type.value,
+                t.source.value,
+                t.exchange_tran_id,
+                float(D(t.amount_usdt)),
+                float(D(t.from_profit_usdt)),
+                float(D(t.from_principal_usdt)),
+                float(D(t.principal_before)),
+                float(D(t.principal_after)),
+                float(D(t.equity_before)),
+                float(D(t.equity_after)),
+                float(D(t.nav_before)),
+                float(D(t.nav_after)),
+                t.note or "",
+                t.created_at,
+            ),
+        )
+        await self.db.conn.commit()
+
+    async def has_transfer_by_exchange_id(
+        self, mode: ExecutionMode, exchange_tran_id: str
+    ) -> bool:
+        cur = await self.db.conn.execute(
+            "SELECT 1 FROM capital_transfers WHERE mode = ? AND exchange_tran_id = ? LIMIT 1",
+            (mode.value, exchange_tran_id),
+        )
+        return await cur.fetchone() is not None
+
+    async def list_capital_transfers(
+        self,
+        mode: ExecutionMode,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        since_iso: str | None = None,
+    ) -> tuple[list[CapitalTransfer], int]:
+        if since_iso:
+            cur_cnt = await self.db.conn.execute(
+                "SELECT COUNT(*) FROM capital_transfers WHERE mode = ? AND created_at >= ?",
+                (mode.value, since_iso),
+            )
+            total = int((await cur_cnt.fetchone())[0])
+            cur = await self.db.conn.execute(
+                """
+                SELECT * FROM capital_transfers
+                WHERE mode = ? AND created_at >= ?
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                (mode.value, since_iso, page_size),
+            )
+        else:
+            offset = max(0, (page - 1) * page_size)
+            cur_cnt = await self.db.conn.execute(
+                "SELECT COUNT(*) FROM capital_transfers WHERE mode = ?",
+                (mode.value,),
+            )
+            total = int((await cur_cnt.fetchone())[0])
+            cur = await self.db.conn.execute(
+                """
+                SELECT * FROM capital_transfers
+                WHERE mode = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ? OFFSET ?
+                """,
+                (mode.value, page_size, offset),
+            )
+        return [self._row_to_capital_transfer(r) for r in await cur.fetchall()], total
+
+    async def get_transfer_totals(self, mode: ExecutionMode) -> tuple[Decimal, Decimal]:
+        """Return (total_deposited_usdt, total_withdrawn_usdt)."""
+        cur = await self.db.conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN transfer_type = 'DEPOSIT' THEN amount_usdt ELSE 0.0 END), 0.0) AS deposited,
+                COALESCE(SUM(CASE WHEN transfer_type = 'WITHDRAW' THEN amount_usdt ELSE 0.0 END), 0.0) AS withdrawn
+            FROM capital_transfers
+            WHERE mode = ?
+            """,
+            (mode.value,),
+        )
+        r = await cur.fetchone()
+        return D(r["deposited"]), D(r["withdrawn"])
 
     async def initialize_admin_password_once(self, password_hash: str) -> bool:
         """Atomically set admin_password_hash ONLY when uninitialized ('')."""
@@ -150,8 +429,8 @@ class Repository:
             INSERT INTO equity_snapshots (
                 mode, timestamp, principal_usdt, realized_pnl_usdt, unrealized_pnl_usdt,
                 locked_profit_usdt, equity_total_usdt, sizing_base_usdt, used_margin_usdt,
-                open_risk_usdt, hwm_usdt, drawdown_pct, total_fees_usdt, total_funding_usdt
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                open_risk_usdt, hwm_usdt, drawdown_pct, total_fees_usdt, total_funding_usdt, nav
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 snap.mode.value,
@@ -168,6 +447,7 @@ class Repository:
                 float(snap.drawdown_pct),
                 float(snap.total_fees_usdt),
                 float(snap.total_funding_usdt),
+                float(snap.nav),
             ),
         )
         await self.db.conn.commit()
@@ -212,6 +492,11 @@ class Repository:
                 drawdown_pct=D(r["drawdown_pct"]),
                 total_fees_usdt=D(r["total_fees_usdt"]),
                 total_funding_usdt=D(r["total_funding_usdt"]),
+                nav=(
+                    D(r["nav"])
+                    if "nav" in r.keys() and r["nav"] is not None and D(r["nav"]) > Decimal("0")
+                    else Decimal("1")
+                ),
             )
             for r in rows
         ]
@@ -865,6 +1150,7 @@ class Repository:
         await self.db.conn.execute("DELETE FROM trade_theses WHERE mode = 'PAPER'")
         await self.db.conn.execute("DELETE FROM price_watch_alerts WHERE mode = 'PAPER'")
         await self.db.conn.execute("DELETE FROM equity_snapshots WHERE mode = 'PAPER'")
+        await self.db.conn.execute("DELETE FROM capital_transfers WHERE mode = 'PAPER'")
         await self.db.conn.execute("DELETE FROM ai_decision_logs WHERE mode = 'PAPER'")
         await self.db.conn.execute("UPDATE system_config SET last_funding_slot = NULL WHERE id = 1")
         await self.db.conn.commit()

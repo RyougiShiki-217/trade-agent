@@ -213,7 +213,7 @@ export function SettingsTab({
         body: JSON.stringify({
           capital_mode: capitalMode,
           strategy_style: strategyStyle,
-          initial_principal_usdt: Number(principal),
+          ...(!config.has_ledger_activity ? { initial_principal_usdt: Number(principal) } : {}),
           whitelist_symbols: whitelist.split(",").map((s: string) => s.trim().toUpperCase()).filter(Boolean),
           risk_params: risk,
           chief_llm: {
@@ -440,7 +440,17 @@ export function SettingsTab({
         <div className="form-grid">
           <div className="field">
             <label>指派本金配额 (USDT)</label>
-            <input type="number" value={principal} onChange={(e) => { setPrincipal(e.target.value); setDirty(true); }} />
+            <input
+              type="number"
+              value={principal}
+              disabled={Boolean(config.has_ledger_activity)}
+              onChange={(e) => { setPrincipal(e.target.value); setDirty(true); }}
+            />
+            {config.has_ledger_activity && (
+              <div className="text-dim" style={{ fontSize: 11, marginTop: 4 }}>
+                已有交易或划转记录，请前往「总览控制台」通过「入金 / 出金」或「同步币安」调整资金
+              </div>
+            )}
           </div>
           <div className="field">
             <label>收益管理模式</label>

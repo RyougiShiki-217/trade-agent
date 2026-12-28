@@ -61,6 +61,10 @@ class WakeupScheduler:
         self._stop_event.clear()
         self._worker_task = asyncio.create_task(self._worker_loop(), name="wakeup-scheduler")
 
+    def execution_lock(self) -> asyncio.Lock:
+        """Expose Single-Flight mutex to serialize capital transfers with AI decisions."""
+        return self._lock
+
     async def wait_current_in_flight(self) -> None:
         """Clear unstarted events and block until any currently executing decision completes."""
         self._pending.clear()

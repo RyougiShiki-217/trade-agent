@@ -16,6 +16,14 @@ export interface DashboardSummary {
   realized_pnl_usdt: number;
   unrealized_pnl_usdt: number;
   total_return_pct: number;
+  nav?: number;
+  twr_return_pct?: number;
+  withdrawn_profit_usdt?: number;
+  total_deposited_usdt?: number;
+  total_withdrawn_usdt?: number;
+  net_contributed_usdt?: number;
+  has_ledger_activity?: boolean;
+  exchange_wallet_balance_usdt?: number | null;
   used_margin_usdt: number;
   available_balance_usdt: number;
   open_risk_usdt: number;
@@ -46,6 +54,62 @@ export interface EquityPoint {
   hwm: number;
   drawdown_pct: number;
   open_risk: number;
+  nav?: number;
+}
+
+export interface EquityTransferMarker {
+  id: string;
+  timestamp: string;
+  type: "DEPOSIT" | "WITHDRAW";
+  source: "MANUAL" | "BINANCE_SYNC";
+  amount_usdt: number;
+  equity_after: number;
+  nav_after: number;
+  note: string;
+}
+
+export interface CapitalTransferItem {
+  id: string;
+  mode: "PAPER" | "LIVE";
+  type: "DEPOSIT" | "WITHDRAW";
+  source: "MANUAL" | "BINANCE_SYNC";
+  exchange_tran_id: string | null;
+  amount_usdt: number;
+  from_profit_usdt: number;
+  from_principal_usdt: number;
+  principal_before: number;
+  principal_after: number;
+  equity_before: number;
+  equity_after: number;
+  nav_before: number;
+  nav_after: number;
+  note: string;
+  created_at: string;
+}
+
+export interface CapitalStatus {
+  mode: "PAPER" | "LIVE";
+  capital_mode: "COMPOUND" | "SIMPLE";
+  principal_usdt: number;
+  withdrawn_profit_usdt: number;
+  locked_profit_usdt: number;
+  realized_pnl_usdt: number;
+  unrealized_pnl_usdt: number;
+  equity_total_usdt: number;
+  active_equity_usdt: number;
+  sizing_base_usdt: number;
+  nav: number;
+  twr_return_pct: number;
+  total_deposited_usdt: number;
+  total_withdrawn_usdt: number;
+  net_contributed_usdt: number;
+  max_withdrawable_usdt: number;
+  used_margin_usdt: number;
+  pending_entry_margin_usdt: number;
+  has_ledger_activity: boolean;
+  exchange_wallet_balance_usdt: number | null;
+  exchange_available_balance_usdt: number | null;
+  last_transfer_sync_ms: number | null;
 }
 
 export interface ActivePosition {
