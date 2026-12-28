@@ -27,6 +27,12 @@ class CapitalMode(str, Enum):
     SIMPLE = "SIMPLE"
 
 
+class StrategyStyle(str, Enum):
+    CONSERVATIVE = "CONSERVATIVE"
+    BALANCED = "BALANCED"
+    AGGRESSIVE = "AGGRESSIVE"
+
+
 class Side(str, Enum):
     LONG = "LONG"
     SHORT = "SHORT"

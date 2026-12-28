@@ -486,6 +486,7 @@ CREATE TABLE IF NOT EXISTS system_config (
     engine_state TEXT NOT NULL DEFAULT 'STOPPED',
     execution_mode TEXT NOT NULL DEFAULT 'PAPER',          -- 'PAPER' | 'LIVE'
     capital_mode TEXT NOT NULL DEFAULT 'COMPOUND',         -- 'COMPOUND' | 'SIMPLE'
+    strategy_style TEXT NOT NULL DEFAULT 'BALANCED',       -- 'CONSERVATIVE' | 'BALANCED' | 'AGGRESSIVE'
     initial_principal_usdt REAL NOT NULL DEFAULT 1000.0,
     whitelist_symbols_json TEXT NOT NULL DEFAULT '["BTCUSDT","ETHUSDT","SOLUSDT"]',
     -- 风控参数 JSON (max_leverage, single_risk_pct, portfolio_risk_pct, min_sl_pct, daily_dd_pct, max_dd_pct 等)

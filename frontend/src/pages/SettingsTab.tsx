@@ -28,6 +28,28 @@ const DEFAULT_AGY_MODELS: { id: string; label: string }[] = [
   { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)" },
 ];
 
+const STYLE_PRESET_META: {
+  id: "CONSERVATIVE" | "BALANCED" | "AGGRESSIVE";
+  label: string;
+  desc: string;
+}[] = [
+  {
+    id: "CONSERVATIVE",
+    label: "保守 CONSERVATIVE",
+    desc: "严控回撤优先：单利锁利、4H+1H 严格共振、宏观异常观望，单笔风险 1.0% / 最高 6x / R:R ≥ 2.0 / 最多 1 仓。",
+  },
+  {
+    id: "BALANCED",
+    label: "平衡 BALANCED",
+    desc: "机构波段默认档：自动复利、顺大势找回踩共振，单笔风险 2.0% / 最高 15x / R:R ≥ 1.5 / 最多 2 仓。",
+  },
+  {
+    id: "AGGRESSIVE",
+    label: "进取 AGGRESSIVE",
+    desc: "主动捕捉高胜率机会：趋势延续 + 区间极值/突破 + 积极挂限价单，单笔风险 3.0% / 最高 20x / R:R ≥ 1.2 / 最多 3 仓。",
+  },
+];
+
 export function SettingsTab({
   config,
   onSaved,
@@ -39,6 +61,9 @@ export function SettingsTab({
 }) {
   const [principal, setPrincipal] = useState(String(config.initial_principal_usdt));
   const [capitalMode, setCapitalMode] = useState(config.capital_mode);
+  const [strategyStyle, setStrategyStyle] = useState<"CONSERVATIVE" | "BALANCED" | "AGGRESSIVE">(
+    config.strategy_style || "BALANCED"
+  );
   const [whitelist, setWhitelist] = useState((config.whitelist_symbols || []).join(", "));
   const [risk, setRisk] = useState<any>({ ...config.risk_params });
   const [chief, setChief] = useState<any>({ ...config.llm_config.chief, api_key: "" });
@@ -169,6 +194,7 @@ export function SettingsTab({
     syncedUpdatedAtRef.current = config.updated_at;
     setPrincipal(String(config.initial_principal_usdt));
     setCapitalMode(config.capital_mode);
+    setStrategyStyle(config.strategy_style || "BALANCED");
     setWhitelist((config.whitelist_symbols || []).join(", "));
     setRisk({ ...config.risk_params });
     setChief({ ...config.llm_config.chief, api_key: "" });
@@ -186,6 +212,7 @@ export function SettingsTab({
         method: "PUT",
         body: JSON.stringify({
           capital_mode: capitalMode,
+          strategy_style: strategyStyle,
           initial_principal_usdt: Number(principal),
           whitelist_symbols: whitelist.split(",").map((s: string) => s.trim().toUpperCase()).filter(Boolean),
           risk_params: risk,
@@ -276,6 +303,22 @@ export function SettingsTab({
     } catch (err: any) {
       onToast(`重置失败: ${err.message}`);
     }
+  };
+
+  const applyStrategyPreset = (styleId: "CONSERVATIVE" | "BALANCED" | "AGGRESSIVE") => {
+    setStrategyStyle(styleId);
+    const preset = config.strategy_presets?.[styleId];
+    if (preset) {
+      if (preset.capital_mode) {
+        setCapitalMode(preset.capital_mode);
+      }
+      if (preset.risk_params) {
+        setRisk((prev: any) => ({ ...prev, ...preset.risk_params }));
+      }
+    }
+    setDirty(true);
+    const meta = STYLE_PRESET_META.find((m) => m.id === styleId);
+    onToast(`已套用「${meta?.label || styleId}」预设参数，可继续微调后点击保存`);
   };
 
   const renderModelField = (role: "chief" | "helper") => {
@@ -414,7 +457,26 @@ export function SettingsTab({
       </div>
 
       <div className="card">
-        <div className="card-title">确定性硬风控参数（AI 不可绕过）</div>
+        <div className="card-title">
+          <span>策略风格预设（AI 操盘风格 + 推荐风控参数）</span>
+          <div className="btn-group">
+            {STYLE_PRESET_META.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`btn ${strategyStyle === item.id ? "btn-primary" : ""}`}
+                onClick={() => applyStrategyPreset(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="text-dim" style={{ fontSize: 12, lineHeight: 1.5, marginBottom: 12 }}>
+          {STYLE_PRESET_META.find((m) => m.id === strategyStyle)?.desc}
+          {" "}（切换档位会自动填充下方收益模式与风控建议值，仍可手动微调；点击底部「保存全部配置」后生效）
+        </div>
+        <div className="card-title" style={{ marginTop: 4 }}>确定性硬风控参数（AI 不可绕过）</div>
         <div className="form-grid">
           {[
             ["max_leverage", "最高杠杆上限 (x)"],

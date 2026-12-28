@@ -29,8 +29,23 @@ from app.cognitive.llm_router import (
     resolve_agy_home,
 )
 from app.config import SecretBox, hash_password
-from app.domain.enums import BinanceEnv, CapitalMode, EngineState, ExecutionMode, OrderPurpose, ThesisStatus
-from app.domain.models import D, LLMConfig, LLMProviderSlot, RiskParams
+from app.domain.enums import (
+    BinanceEnv,
+    CapitalMode,
+    EngineState,
+    ExecutionMode,
+    OrderPurpose,
+    StrategyStyle,
+    ThesisStatus,
+)
+from app.domain.models import (
+    D,
+    LLMConfig,
+    LLMProviderSlot,
+    RiskParams,
+    get_strategy_preset,
+    serialize_strategy_presets,
+)
 from app.execution.ccxt_utils import create_binanceusdm_client, mask_proxy_url, normalize_proxy_url
 from app.orchestrator import TradingOrchestrator
 
@@ -175,6 +190,7 @@ async def dashboard_summary(request: Request, _user: str = Depends(require_auth)
         "execution_mode": cfg.execution_mode.value,
         "binance_env": cfg.binance_env.value,
         "capital_mode": cfg.capital_mode.value,
+        "strategy_style": cfg.strategy_style.value,
         "ws_connected": orch.ws_hub.connected,
         "offline_mode": orch.offline,
         "is_thinking": orch.scheduler.is_thinking,
@@ -508,6 +524,8 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
         "execution_mode": cfg.execution_mode.value,
         "binance_env": cfg.binance_env.value,
         "capital_mode": cfg.capital_mode.value,
+        "strategy_style": cfg.strategy_style.value,
+        "strategy_presets": serialize_strategy_presets(),
         "initial_principal_usdt": float(cfg.initial_principal_usdt),
         "whitelist_symbols": cfg.whitelist_symbols,
         "risk_params": cfg.risk_params.to_dict(),
@@ -578,6 +596,8 @@ class LLMSlotUpdate(BaseModel):
 
 class ConfigUpdateBody(BaseModel):
     capital_mode: str | None = None
+    strategy_style: str | None = None
+    apply_style_preset: bool = False
     initial_principal_usdt: float | None = Field(default=None, gt=0)
     whitelist_symbols: list[str] | None = None
     risk_params: dict[str, Any] | None = None
@@ -600,6 +620,19 @@ async def update_config(
     cfg = await orch.repo.get_config()
     updates: dict[str, Any] = {}
 
+    target_style = cfg.strategy_style
+    if body.strategy_style is not None:
+        try:
+            target_style = StrategyStyle(body.strategy_style.upper().strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="不支持的策略风格预设")
+        updates["strategy_style"] = target_style
+
+    if body.apply_style_preset:
+        preset_cap, preset_risk = get_strategy_preset(target_style, cfg.risk_params)
+        updates["capital_mode"] = preset_cap
+        updates["risk_params"] = preset_risk
+
     if body.capital_mode is not None:
         updates["capital_mode"] = CapitalMode(body.capital_mode)
     if body.initial_principal_usdt is not None:
@@ -612,7 +645,8 @@ async def update_config(
         for sym in cleaned:
             orch.cache.ensure_symbol(sym)
     if body.risk_params is not None:
-        merged = cfg.risk_params.to_dict()
+        base_risk_obj = updates.get("risk_params", cfg.risk_params)
+        merged = base_risk_obj.to_dict()
         merged.update(body.risk_params)
         updates["risk_params"] = RiskParams.from_dict(merged)
 

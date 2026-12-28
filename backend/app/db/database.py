@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS system_config (
     engine_state TEXT NOT NULL DEFAULT 'STOPPED',
     execution_mode TEXT NOT NULL DEFAULT 'PAPER',
     capital_mode TEXT NOT NULL DEFAULT 'COMPOUND',
+    strategy_style TEXT NOT NULL DEFAULT 'BALANCED',
     initial_principal_usdt REAL NOT NULL DEFAULT 1000.0,
     whitelist_symbols_json TEXT NOT NULL DEFAULT '["BTCUSDT","ETHUSDT","SOLUSDT"]',
     risk_params_json TEXT NOT NULL,
@@ -232,6 +233,10 @@ class Database:
         if "last_funding_slot" not in cols:
             await self.conn.execute(
                 "ALTER TABLE system_config ADD COLUMN last_funding_slot TEXT;"
+            )
+        if "strategy_style" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE system_config ADD COLUMN strategy_style TEXT NOT NULL DEFAULT 'BALANCED';"
             )
 
         cur_ord = await self.conn.execute("PRAGMA table_info(orders);")

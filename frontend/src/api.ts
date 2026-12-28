@@ -3,6 +3,7 @@ export interface DashboardSummary {
   execution_mode: "PAPER" | "LIVE";
   binance_env?: "MAINNET" | "DEMO";
   capital_mode: "COMPOUND" | "SIMPLE";
+  strategy_style?: "CONSERVATIVE" | "BALANCED" | "AGGRESSIVE";
   ws_connected: boolean;
   offline_mode: boolean;
   is_thinking: boolean;

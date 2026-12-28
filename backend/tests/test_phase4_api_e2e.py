@@ -650,3 +650,103 @@ async def test_ccxt_proxy_end_to_end_http_and_socks5(monkeypatch: pytest.MonkeyP
         await target_srv.wait_closed()
         await http_proxy_srv.wait_closed()
         await socks_proxy_srv.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_strategy_style_presets_migration_and_api_switching(tmp_path: Path) -> None:
+    import aiosqlite
+    from app.db.database import Database
+    from app.db.repositories import Repository
+    from app.domain.enums import CapitalMode, StrategyStyle
+
+    # 1. Legacy system_config without strategy_style migrates cleanly to BALANCED
+    legacy_db = tmp_path / "legacy_style.db"
+    async with aiosqlite.connect(str(legacy_db)) as conn:
+        await conn.execute(
+            """
+            CREATE TABLE system_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                engine_state TEXT NOT NULL DEFAULT 'STOPPED',
+                execution_mode TEXT NOT NULL DEFAULT 'PAPER',
+                capital_mode TEXT NOT NULL DEFAULT 'COMPOUND',
+                initial_principal_usdt REAL NOT NULL DEFAULT 1000.0,
+                whitelist_symbols_json TEXT NOT NULL DEFAULT '["BTCUSDT"]',
+                risk_params_json TEXT NOT NULL DEFAULT '{}',
+                llm_config_json TEXT NOT NULL DEFAULT '{}',
+                binance_api_key_enc TEXT,
+                binance_api_secret_enc TEXT,
+                binance_env TEXT NOT NULL DEFAULT 'MAINNET',
+                proxy_url_enc TEXT,
+                admin_password_hash TEXT NOT NULL DEFAULT '',
+                cooldown_until TEXT,
+                hwm_equity_usdt REAL NOT NULL DEFAULT 1000.0,
+                day_start_equity_usdt REAL NOT NULL DEFAULT 1000.0,
+                day_start_date_utc TEXT NOT NULL DEFAULT '2026-01-01',
+                updated_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00+00:00'
+            );
+            """
+        )
+        await conn.execute("INSERT INTO system_config (id) VALUES (1);")
+        await conn.commit()
+
+    db = Database(legacy_db)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        assert (await repo.get_config()).strategy_style == StrategyStyle.BALANCED
+    finally:
+        await db.close()
+
+    # 2. API exposes presets, validates enum, applies preset, and preserves custom fee/slippage
+    app = create_app(db_path=tmp_path / "style_api.db", data_dir=tmp_path, offline=True)
+    with TestClient(app) as client:
+        assert client.post(
+            "/api/auth/setup",
+            json={"password": "testpass123", "confirm_password": "testpass123"},
+        ).status_code == 200
+
+        cfg0 = client.get("/api/config").json()
+        assert cfg0["strategy_style"] == "BALANCED"
+        assert set(cfg0["strategy_presets"].keys()) == {"CONSERVATIVE", "BALANCED", "AGGRESSIVE"}
+        assert client.get("/api/dashboard/summary").json()["strategy_style"] == "BALANCED"
+
+        # Invalid style -> HTTP 400
+        assert client.put("/api/config", json={"strategy_style": "YOLO"}).status_code == 400
+
+        # Set custom maker_fee and slippage_bps, then switch to CONSERVATIVE with apply_style_preset
+        assert client.put(
+            "/api/config",
+            json={"risk_params": {"maker_fee": 0.0001, "slippage_bps": 4.5}},
+        ).status_code == 200
+
+        r_cons = client.put(
+            "/api/config",
+            json={"strategy_style": "CONSERVATIVE", "apply_style_preset": True},
+        )
+        assert r_cons.status_code == 200
+        c_cfg = r_cons.json()
+        assert c_cfg["strategy_style"] == "CONSERVATIVE"
+        assert c_cfg["capital_mode"] == CapitalMode.SIMPLE.value
+        assert c_cfg["risk_params"]["max_leverage"] == 6
+        assert c_cfg["risk_params"]["single_risk_pct"] == 1.0
+        assert c_cfg["risk_params"]["min_rr_ratio"] == 2.0
+        assert c_cfg["risk_params"]["max_concurrent_positions"] == 1
+        assert c_cfg["risk_params"]["maker_fee"] == 0.0001
+        assert c_cfg["risk_params"]["slippage_bps"] == 4.5
+        assert client.get("/api/dashboard/summary").json()["strategy_style"] == "CONSERVATIVE"
+
+        # Switch to AGGRESSIVE with apply_style_preset
+        r_agg = client.put(
+            "/api/config",
+            json={"strategy_style": "AGGRESSIVE", "apply_style_preset": True},
+        )
+        assert r_agg.status_code == 200
+        a_cfg = r_agg.json()
+        assert a_cfg["strategy_style"] == "AGGRESSIVE"
+        assert a_cfg["capital_mode"] == CapitalMode.COMPOUND.value
+        assert a_cfg["risk_params"]["max_leverage"] == 20
+        assert a_cfg["risk_params"]["single_risk_pct"] == 3.0
+        assert a_cfg["risk_params"]["min_rr_ratio"] == 1.2
+        assert a_cfg["risk_params"]["max_concurrent_positions"] == 3
+        assert a_cfg["risk_params"]["maker_fee"] == 0.0001
+        assert a_cfg["risk_params"]["slippage_bps"] == 4.5

@@ -50,6 +50,21 @@ export function OverviewTab({
             <span className="badge badge-purple">
               {summary.capital_mode === "COMPOUND" ? "自动复利" : "单利锁利"}
             </span>
+            <span
+              className={`badge ${
+                summary.strategy_style === "CONSERVATIVE"
+                  ? "badge-green"
+                  : summary.strategy_style === "AGGRESSIVE"
+                    ? "badge-amber"
+                    : "badge-blue"
+              }`}
+            >
+              {summary.strategy_style === "CONSERVATIVE"
+                ? "保守风格"
+                : summary.strategy_style === "AGGRESSIVE"
+                  ? "进取风格"
+                  : "平衡风格"}
+            </span>
             <span className={`badge ${summary.ws_connected ? "badge-green" : "badge-dim"}`}>
               {summary.offline_mode ? "离线模式" : summary.ws_connected ? "WS 行情正常" : "WS 未连接"}
             </span>

@@ -10,7 +10,7 @@ from decimal import Decimal
 from typing import Any, Awaitable, Callable
 
 from app.cognitive.llm_router import LLMRouter
-from app.cognitive.prompts import CHIEF_TRADER_SYSTEM_PROMPT
+from app.cognitive.prompts import build_chief_trader_system_prompt
 from app.cognitive.reflection_worker import ReflectionWorker
 from app.db.repositories import Repository
 from app.domain.enums import (
@@ -117,6 +117,7 @@ class TraderAgent:
             },
             "engine_state": cfg.engine_state.value,
             "mode": mode.value,
+            "strategy_style": cfg.strategy_style.value,
             "capital_and_risk": {
                 "capital_mode": cfg.capital_mode.value,
                 "principal_usdt": round(float(equity.principal_usdt), 2),
@@ -207,7 +208,7 @@ class TraderAgent:
 
         llm_res = await self.llm_router.invoke_structured(
             cfg.llm_config.chief,
-            CHIEF_TRADER_SYSTEM_PROMPT,
+            build_chief_trader_system_prompt(cfg.strategy_style),
             json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
             TraderDecisionOutput,
             temperature=0.2,

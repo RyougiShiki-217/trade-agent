@@ -21,6 +21,7 @@ from app.domain.enums import (
     OrderType,
     PositionStatus,
     Side,
+    StrategyStyle,
     ThesisStatus,
 )
 from app.domain.models import (
@@ -59,6 +60,11 @@ class Repository:
             binance_env = BinanceEnv.DEMO
         else:
             binance_env = BinanceEnv.MAINNET
+        raw_style = str(row["strategy_style"] or "BALANCED").upper() if "strategy_style" in row.keys() else "BALANCED"
+        try:
+            strategy_style = StrategyStyle(raw_style)
+        except ValueError:
+            strategy_style = StrategyStyle.BALANCED
         return SystemConfig(
             engine_state=EngineState(row["engine_state"]),
             execution_mode=ExecutionMode(row["execution_mode"]),
@@ -78,6 +84,7 @@ class Repository:
             binance_env=binance_env,
             proxy_url_enc=row["proxy_url_enc"],
             last_funding_slot=row["last_funding_slot"],
+            strategy_style=strategy_style,
         )
 
     async def update_config(self, **fields: Any) -> SystemConfig:
@@ -85,6 +92,7 @@ class Repository:
             "engine_state": lambda v: v.value if isinstance(v, EngineState) else v,
             "execution_mode": lambda v: v.value if isinstance(v, ExecutionMode) else v,
             "capital_mode": lambda v: v.value if isinstance(v, CapitalMode) else v,
+            "strategy_style": lambda v: v.value if isinstance(v, StrategyStyle) else str(v).upper(),
             "initial_principal_usdt": lambda v: float(D(v)),
             "whitelist_symbols": lambda v: json.dumps([s.upper().strip() for s in v]),
             "risk_params": lambda v: json.dumps(v.to_dict() if isinstance(v, RiskParams) else v),

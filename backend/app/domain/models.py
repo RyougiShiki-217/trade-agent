@@ -24,6 +24,7 @@ from app.domain.enums import (
     OrderType,
     PositionStatus,
     Side,
+    StrategyStyle,
     ThesisStatus,
 )
 
@@ -198,6 +199,87 @@ class RiskParams:
         )
 
 
+STRATEGY_STYLE_PRESETS: dict[StrategyStyle, dict[str, Any]] = {
+    StrategyStyle.CONSERVATIVE: {
+        "capital_mode": CapitalMode.SIMPLE.value,
+        "risk_params": {
+            "max_leverage": 6,
+            "single_risk_pct": 1.0,
+            "portfolio_risk_pct": 2.5,
+            "max_concurrent_positions": 1,
+            "min_sl_pct": 0.40,
+            "max_symbol_margin_pct": 25.0,
+            "max_total_margin_pct": 50.0,
+            "daily_dd_pct": 3.0,
+            "cooldown_hours": 18,
+            "max_dd_pct": 12.0,
+            "min_rr_ratio": 2.0,
+            "allow_pyramiding": False,
+        },
+    },
+    StrategyStyle.BALANCED: {
+        "capital_mode": CapitalMode.COMPOUND.value,
+        "risk_params": {
+            "max_leverage": 15,
+            "single_risk_pct": 2.0,
+            "portfolio_risk_pct": 5.0,
+            "max_concurrent_positions": 2,
+            "min_sl_pct": 0.30,
+            "max_symbol_margin_pct": 40.0,
+            "max_total_margin_pct": 80.0,
+            "daily_dd_pct": 6.0,
+            "cooldown_hours": 12,
+            "max_dd_pct": 25.0,
+            "min_rr_ratio": 1.5,
+            "allow_pyramiding": False,
+        },
+    },
+    StrategyStyle.AGGRESSIVE: {
+        "capital_mode": CapitalMode.COMPOUND.value,
+        "risk_params": {
+            "max_leverage": 20,
+            "single_risk_pct": 3.0,
+            "portfolio_risk_pct": 8.0,
+            "max_concurrent_positions": 3,
+            "min_sl_pct": 0.25,
+            "max_symbol_margin_pct": 55.0,
+            "max_total_margin_pct": 90.0,
+            "daily_dd_pct": 9.0,
+            "cooldown_hours": 8,
+            "max_dd_pct": 35.0,
+            "min_rr_ratio": 1.2,
+            "allow_pyramiding": False,
+        },
+    },
+}
+
+
+def get_strategy_preset(
+    style: StrategyStyle | str,
+    base_risk: RiskParams | None = None,
+) -> tuple[CapitalMode, RiskParams]:
+    """Return recommended (capital_mode, risk_params) merged onto `base_risk` preserving fees/slippage."""
+    resolved = (
+        style
+        if isinstance(style, StrategyStyle)
+        else StrategyStyle(str(style).upper().strip())
+    )
+    preset = STRATEGY_STYLE_PRESETS[resolved]
+    merged = (base_risk or RiskParams()).to_dict()
+    merged.update(preset["risk_params"])
+    return CapitalMode(preset["capital_mode"]), RiskParams.from_dict(merged)
+
+
+def serialize_strategy_presets() -> dict[str, dict[str, Any]]:
+    return {
+        st.value: {
+            "capital_mode": data["capital_mode"],
+            "risk_params": dict(data["risk_params"]),
+        }
+        for st, data in STRATEGY_STYLE_PRESETS.items()
+    }
+
+
 @dataclass
 class LLMProviderSlot:
     provider: str = "openai"  # 'openai' | 'anthropic' | 'gemini' | 'deepseek' | 'openrouter' | 'agy_cli'
@@ -310,6 +392,7 @@ class SystemConfig:
     binance_env: BinanceEnv = BinanceEnv.MAINNET
     proxy_url_enc: str | None = None
     last_funding_slot: str | None = None
+    strategy_style: StrategyStyle = StrategyStyle.BALANCED
 
 
 @dataclass

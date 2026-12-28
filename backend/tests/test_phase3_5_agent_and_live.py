@@ -490,17 +490,26 @@ def test_all_llm_prompts_are_pure_english() -> None:
         HELPER_ANOMALY_RECON_SYSTEM_PROMPT,
         HELPER_NEWS_SYSTEM_PROMPT,
         HELPER_REFLECTION_SYSTEM_PROMPT,
+        build_chief_trader_system_prompt,
     )
+    from app.domain.enums import StrategyStyle
 
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
-    for name, text in [
+    prompt_items = [
         ("CHIEF_TRADER_SYSTEM_PROMPT", CHIEF_TRADER_SYSTEM_PROMPT),
         ("HELPER_NEWS_SYSTEM_PROMPT", HELPER_NEWS_SYSTEM_PROMPT),
         ("HELPER_ANOMALY_RECON_SYSTEM_PROMPT", HELPER_ANOMALY_RECON_SYSTEM_PROMPT),
         ("HELPER_REFLECTION_SYSTEM_PROMPT", HELPER_REFLECTION_SYSTEM_PROMPT),
         ("MacroHazardState.summary", MacroHazardState().summary),
-    ]:
+    ]
+    for st in StrategyStyle:
+        prompt_items.append((f"chief_{st.value}", build_chief_trader_system_prompt(st)))
+    for name, text in prompt_items:
         assert not cjk_re.search(text), f"{name} must not contain CJK characters"
+
+    assert "CONSERVATIVE" in build_chief_trader_system_prompt(StrategyStyle.CONSERVATIVE)
+    assert "BALANCED" in build_chief_trader_system_prompt(StrategyStyle.BALANCED)
+    assert "AGGRESSIVE" in build_chief_trader_system_prompt(StrategyStyle.AGGRESSIVE)
 
 
 @pytest.mark.asyncio
