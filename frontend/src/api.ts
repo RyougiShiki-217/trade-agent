@@ -26,13 +26,6 @@ export interface DashboardSummary {
   total_funding_usdt: number;
   open_position_count: number;
   pending_order_count: number;
-  token_cost: {
-    total_cost_usd: number;
-    total_tokens: number;
-    today_cost_usd: number;
-    today_tokens: number;
-    total_calls: number;
-  };
   macro_hazard: {
     hazard_level: string;
     summary: string;
@@ -119,7 +112,6 @@ export interface DecisionLog {
   }[];
   prompt_tokens: number;
   completion_tokens: number;
-  cost_usd: number;
   latency_ms: number;
   status: string;
   created_at: string;

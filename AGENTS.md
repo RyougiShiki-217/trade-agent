@@ -57,7 +57,7 @@ backend/app/
   scheduler/
     wakeup_scheduler.py          # 5 级优先队列（P0..P4）、防抖冷却、Single-Flight 单飞互斥锁
   cognitive/
-    llm_router.py                # 多模型路由（OpenAI 兼容 / Anthropic / Gemini / 免 Key agy_cli）与账单统计
+    llm_router.py                # 多模型路由（OpenAI 兼容 / Anthropic / Gemini / 免 Key agy_cli）
     prompts.py                   # Chief Trader 与 Helper 系统提示词
     trader_agent.py              # 上下文组装 -> LLM -> RiskEngine -> IBroker 决策闭环
     reflection_worker.py         # 异步平仓复盘（MAE/MFE/R 倍数）与最近 3 + 同状态 2 经验检索

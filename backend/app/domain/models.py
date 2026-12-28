@@ -204,8 +204,6 @@ class LLMProviderSlot:
     model: str = "gpt-4o"
     base_url: str = "https://api.openai.com/v1"
     api_key_enc: str | None = None
-    input_cost_per_1m: float = 2.5
-    output_cost_per_1m: float = 10.0
 
     @property
     def is_keyless(self) -> bool:
@@ -221,8 +219,6 @@ class LLMProviderSlot:
             "model": self.model,
             "base_url": self.base_url,
             "api_key_enc": self.api_key_enc,
-            "input_cost_per_1m": self.input_cost_per_1m,
-            "output_cost_per_1m": self.output_cost_per_1m,
         }
 
     @classmethod
@@ -235,8 +231,6 @@ class LLMProviderSlot:
             model=str(data.get("model", base.model)),
             base_url=str(data.get("base_url", base.base_url)),
             api_key_enc=data.get("api_key_enc", base.api_key_enc),
-            input_cost_per_1m=float(data.get("input_cost_per_1m", base.input_cost_per_1m)),
-            output_cost_per_1m=float(data.get("output_cost_per_1m", base.output_cost_per_1m)),
         )
 
 
@@ -247,8 +241,6 @@ class LLMConfig:
             provider="openai",
             model="gpt-4o",
             base_url="https://api.openai.com/v1",
-            input_cost_per_1m=2.5,
-            output_cost_per_1m=10.0,
         )
     )
     helper: LLMProviderSlot = field(
@@ -256,8 +248,6 @@ class LLMConfig:
             provider="openai",
             model="gpt-4o-mini",
             base_url="https://api.openai.com/v1",
-            input_cost_per_1m=0.15,
-            output_cost_per_1m=0.60,
         )
     )
 

@@ -127,7 +127,6 @@ def test_full_api_e2e_lifecycle_and_spa(tmp_path: Path) -> None:
                 prompt_tokens=1000,
                 completion_tokens=150,
                 cached_tokens=0,
-                cost_usd=0.004,
                 latency_ms=80,
                 status="SUCCESS",
             )
@@ -152,6 +151,8 @@ def test_full_api_e2e_lifecycle_and_spa(tmp_path: Path) -> None:
         logs_resp = client.get("/api/logs/decisions").json()
         assert logs_resp["total"] >= 1
         assert logs_resp["items"][0]["risk_audit"][0]["verdict"] in ("APPROVED", "CLAMPED")
+        assert "cost_usd" not in logs_resp["items"][0]
+        assert "token_cost" not in client.get("/api/dashboard/summary").json()
 
         # 7. Kill switch requires explicit confirmation
         assert client.post("/api/control/kill-switch", json={"confirm": "NO"}).status_code == 400

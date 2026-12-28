@@ -441,7 +441,6 @@ class TradingOrchestrator:
             prompt_tokens=res.prompt_tokens,
             completion_tokens=res.completion_tokens,
             cached_tokens=res.cached_tokens,
-            cost_usd=res.cost_usd,
             latency_ms=res.latency_ms,
             status=res.status,
         )
@@ -456,7 +455,6 @@ class TradingOrchestrator:
                 "model_name": res.model_name,
                 "market_assessment": res.parsed.hazard_level if res.parsed else None,
                 "inner_monologue": res.parsed.summary if res.parsed else res.error,
-                "cost_usd": res.cost_usd,
                 "latency_ms": res.latency_ms,
                 "status": res.status,
                 "created_at": utc_now_iso(),
@@ -522,7 +520,6 @@ class TradingOrchestrator:
             prompt_tokens=res.prompt_tokens,
             completion_tokens=res.completion_tokens,
             cached_tokens=res.cached_tokens,
-            cost_usd=res.cost_usd,
             latency_ms=res.latency_ms,
             status=res.status,
         )
@@ -537,7 +534,6 @@ class TradingOrchestrator:
                 "model_name": res.model_name,
                 "market_assessment": res.parsed.hazard_level if res.parsed else None,
                 "inner_monologue": res.parsed.summary if res.parsed else res.error,
-                "cost_usd": res.cost_usd,
                 "latency_ms": res.latency_ms,
                 "status": res.status,
                 "created_at": utc_now_iso(),

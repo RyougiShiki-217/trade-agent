@@ -33,7 +33,6 @@ class LLMCallResult(Generic[T]):
     prompt_tokens: int
     completion_tokens: int
     cached_tokens: int
-    cost_usd: float
     latency_ms: int
     status: str  # 'SUCCESS' | 'PARSE_ERROR' | 'API_ERROR'
     error: str | None = None
@@ -50,13 +49,6 @@ def _extract_json_text(raw: str) -> str:
     if start != -1 and end > start:
         return text[start : end + 1]
     return text
-
-
-def _calc_cost(slot: LLMProviderSlot, prompt_tokens: int, completion_tokens: int) -> float:
-    return (
-        (prompt_tokens / 1_000_000.0) * slot.input_cost_per_1m
-        + (completion_tokens / 1_000_000.0) * slot.output_cost_per_1m
-    )
 
 
 AGY_MODEL_ALIASES: dict[str, str] = {
@@ -328,7 +320,6 @@ class LLMRouter:
                 prompt_tokens=0,
                 completion_tokens=0,
                 cached_tokens=0,
-                cost_usd=0.0,
                 latency_ms=0,
                 status="API_ERROR",
                 error=f"未配置 {slot.provider}/{slot.model} 的 API Key",
@@ -368,7 +359,6 @@ class LLMRouter:
                     prompt_tokens=total_pt,
                     completion_tokens=total_ct,
                     cached_tokens=total_cached,
-                    cost_usd=_calc_cost(slot, total_pt, total_ct),
                     latency_ms=latency_ms,
                     status="SUCCESS",
                 )
@@ -388,7 +378,6 @@ class LLMRouter:
                     prompt_tokens=total_pt,
                     completion_tokens=total_ct,
                     cached_tokens=total_cached,
-                    cost_usd=_calc_cost(slot, total_pt, total_ct),
                     latency_ms=latency_ms,
                     status="PARSE_ERROR",
                     error=last_err[:500],
@@ -402,7 +391,6 @@ class LLMRouter:
                     prompt_tokens=total_pt,
                     completion_tokens=total_ct,
                     cached_tokens=total_cached,
-                    cost_usd=_calc_cost(slot, total_pt, total_ct),
                     latency_ms=latency_ms,
                     status="API_ERROR",
                     error=str(exc)[:500],
@@ -416,7 +404,6 @@ class LLMRouter:
             prompt_tokens=total_pt,
             completion_tokens=total_ct,
             cached_tokens=total_cached,
-            cost_usd=_calc_cost(slot, total_pt, total_ct),
             latency_ms=latency_ms,
             status="PARSE_ERROR",
             error=last_err[:500],

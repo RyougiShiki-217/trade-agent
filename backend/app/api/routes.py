@@ -165,7 +165,6 @@ async def dashboard_summary(request: Request, _user: str = Depends(require_auth)
         if cfg.day_start_equity_usdt > 0 and eq.active_equity_usdt < cfg.day_start_equity_usdt
         else 0.0
     )
-    token_cost = await orch.repo.get_token_cost_summary(cfg.execution_mode)
     total_ret_pct = (
         float((eq.equity_total_usdt - eq.principal_usdt) / eq.principal_usdt * Decimal("100"))
         if eq.principal_usdt > 0
@@ -201,7 +200,6 @@ async def dashboard_summary(request: Request, _user: str = Depends(require_auth)
         "total_funding_usdt": round(float(bal.funding_paid), 2),
         "open_position_count": len(open_positions),
         "pending_order_count": len(pending_entries),
-        "token_cost": token_cost,
         "macro_hazard": orch.news_worker.state.to_dict(),
         "mark_prices": {k: float(v) for k, v in orch.cache.get_mark_prices().items()},
     }
@@ -525,8 +523,6 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
                 "has_api_key": bool(c_key),
                 "is_keyless": chief.is_keyless,
                 "is_configured": chief.is_configured,
-                "input_cost_per_1m": chief.input_cost_per_1m,
-                "output_cost_per_1m": chief.output_cost_per_1m,
             },
             "helper": {
                 "provider": helper.provider,
@@ -536,8 +532,6 @@ def _serialize_config_masked(cfg: Any, box: SecretBox) -> dict[str, Any]:
                 "has_api_key": bool(h_key),
                 "is_keyless": helper.is_keyless,
                 "is_configured": helper.is_configured,
-                "input_cost_per_1m": helper.input_cost_per_1m,
-                "output_cost_per_1m": helper.output_cost_per_1m,
             },
         },
         "binance_api_key_masked": box.mask_secret(bn_key),
@@ -580,8 +574,6 @@ class LLMSlotUpdate(BaseModel):
     model: str | None = None
     base_url: str | None = None
     api_key: str | None = None
-    input_cost_per_1m: float | None = None
-    output_cost_per_1m: float | None = None
 
 
 class ConfigUpdateBody(BaseModel):
@@ -633,12 +625,6 @@ async def update_config(
             base_url=upd.base_url if upd.base_url is not None else cur.base_url,
             api_key_enc=(
                 box.encrypt(upd.api_key) if upd.api_key else cur.api_key_enc
-            ),
-            input_cost_per_1m=(
-                upd.input_cost_per_1m if upd.input_cost_per_1m is not None else cur.input_cost_per_1m
-            ),
-            output_cost_per_1m=(
-                upd.output_cost_per_1m if upd.output_cost_per_1m is not None else cur.output_cost_per_1m
             ),
         )
 
@@ -729,8 +715,6 @@ async def test_llm_connectivity(
         model=body.model if body.model is not None else base_slot.model,
         base_url=body.base_url if body.base_url is not None else base_slot.base_url,
         api_key_enc=box.encrypt(body.api_key) if body.api_key else base_slot.api_key_enc,
-        input_cost_per_1m=base_slot.input_cost_per_1m,
-        output_cost_per_1m=base_slot.output_cost_per_1m,
     )
     res = await orch.llm_router.invoke_structured(
         slot,

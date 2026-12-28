@@ -648,7 +648,6 @@ class Repository:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         cached_tokens: int = 0,
-        cost_usd: float = 0.0,
         latency_ms: int = 0,
         status: str = "SUCCESS",
         created_at: str | None = None,
@@ -660,9 +659,9 @@ class Repository:
                 mode, role, trigger_type, trigger_summary, model_name,
                 market_assessment, inner_monologue, raw_actions_json,
                 risk_audit_json, execution_results_json, prompt_tokens,
-                completion_tokens, cached_tokens, cost_usd, latency_ms,
+                completion_tokens, cached_tokens, latency_ms,
                 status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 mode.value,
@@ -682,7 +681,6 @@ class Repository:
                 prompt_tokens,
                 completion_tokens,
                 cached_tokens,
-                cost_usd,
                 latency_ms,
                 status,
                 ts,
@@ -728,37 +726,12 @@ class Repository:
                     "prompt_tokens": r["prompt_tokens"],
                     "completion_tokens": r["completion_tokens"],
                     "cached_tokens": r["cached_tokens"],
-                    "cost_usd": r["cost_usd"],
                     "latency_ms": r["latency_ms"],
                     "status": r["status"],
                     "created_at": r["created_at"],
                 }
             )
         return items, total
-
-    async def get_token_cost_summary(self, mode: ExecutionMode) -> dict[str, Any]:
-        today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        cur = await self.db.conn.execute(
-            """
-            SELECT
-                COALESCE(SUM(cost_usd), 0.0) AS total_cost,
-                COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens,
-                COALESCE(SUM(CASE WHEN substr(created_at, 1, 10) = ? THEN cost_usd ELSE 0.0 END), 0.0) AS today_cost,
-                COALESCE(SUM(CASE WHEN substr(created_at, 1, 10) = ? THEN prompt_tokens + completion_tokens ELSE 0 END), 0) AS today_tokens,
-                COUNT(*) AS total_calls
-            FROM ai_decision_logs
-            WHERE mode = ?
-            """,
-            (today_prefix, today_prefix, mode.value),
-        )
-        r = await cur.fetchone()
-        return {
-            "total_cost_usd": float(r["total_cost"]),
-            "total_tokens": int(r["total_tokens"]),
-            "today_cost_usd": float(r["today_cost"]),
-            "today_tokens": int(r["today_tokens"]),
-            "total_calls": int(r["total_calls"]),
-        }
 
     # ── trade_reflections ────────────────────────────────────────────────────
 

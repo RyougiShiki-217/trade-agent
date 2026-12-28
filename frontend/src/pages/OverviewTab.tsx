@@ -135,13 +135,6 @@ export function OverviewTab({
             手续费 {summary.total_fees_usdt.toFixed(2)} · 资费 {summary.total_funding_usdt.toFixed(2)}
           </div>
         </div>
-        <div className="kpi-card">
-          <div className="kpi-label">LLM Token 账单</div>
-          <div className="kpi-val mono">${summary.token_cost.total_cost_usd.toFixed(4)}</div>
-          <div className="kpi-sub mono">
-            今日 ${summary.token_cost.today_cost_usd.toFixed(4)} · {summary.token_cost.total_calls} 次
-          </div>
-        </div>
       </div>
 
       <div className="card">

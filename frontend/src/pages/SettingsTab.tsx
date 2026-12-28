@@ -124,8 +124,6 @@ export function SettingsTab({
         provider: newProvider,
         model: replaceModel ? defaultModel : cur.model,
         base_url: agyStatus.path || "agy",
-        input_cost_per_1m: 0,
-        output_cost_per_1m: 0,
       });
     } else if (newProvider === "openai" && (cur.base_url === "agy" || cur.base_url.endsWith("/agy"))) {
       setter({ ...cur, provider: newProvider, base_url: "https://api.openai.com/v1" });
@@ -195,16 +193,12 @@ export function SettingsTab({
             provider: chief.provider,
             model: chief.provider === "agy_cli" ? (chief.model || "").trim() || "default" : chief.model,
             base_url: chief.base_url,
-            input_cost_per_1m: Number(chief.input_cost_per_1m),
-            output_cost_per_1m: Number(chief.output_cost_per_1m),
             ...(chief.api_key ? { api_key: chief.api_key } : {}),
           },
           helper_llm: {
             provider: helper.provider,
             model: helper.provider === "agy_cli" ? (helper.model || "").trim() || "default" : helper.model,
             base_url: helper.base_url,
-            input_cost_per_1m: Number(helper.input_cost_per_1m),
-            output_cost_per_1m: Number(helper.output_cost_per_1m),
             ...(helper.api_key ? { api_key: helper.api_key } : {}),
           },
           ...(bnKey ? { binance_api_key: bnKey } : {}),

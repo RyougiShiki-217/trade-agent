@@ -133,7 +133,6 @@ class ReflectionWorker:
                 prompt_tokens=res.prompt_tokens,
                 completion_tokens=res.completion_tokens,
                 cached_tokens=res.cached_tokens,
-                cost_usd=res.cost_usd,
                 latency_ms=res.latency_ms,
                 status=res.status,
             )

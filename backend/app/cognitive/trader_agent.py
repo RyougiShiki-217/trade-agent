@@ -284,7 +284,6 @@ class TraderAgent:
             prompt_tokens=llm_res.prompt_tokens,
             completion_tokens=llm_res.completion_tokens,
             cached_tokens=llm_res.cached_tokens,
-            cost_usd=llm_res.cost_usd,
             latency_ms=llm_res.latency_ms,
             status=llm_res.status,
         )
@@ -299,7 +298,6 @@ class TraderAgent:
             "inner_monologue": llm_res.parsed.inner_monologue if llm_res.parsed else llm_res.error,
             "risk_audit": risk_audit_list,
             "execution_results": exec_results,
-            "cost_usd": llm_res.cost_usd,
             "latency_ms": llm_res.latency_ms,
             "status": llm_res.status,
             "created_at": utc_now_iso(),

@@ -186,7 +186,7 @@ stateDiagram-v2
 | **P3** | `VOLATILITY_OI_ANOMALY` | 任一白名单币种满足：`15m` 振幅 `> 2.0 * ATR(14)`，或 `15m` 成交量 `> 3.0 * MA20(Vol)`，或 `15m` OI 变动绝对值 `> 3.0%` | 单币种冷却 `15m`，全局最小间隔 `2m` |
 | **P4** | `ADAPTIVE_HEARTBEAT` | **有持仓或有未成交挂单**：`15m` K 线收线后 `+2s`；**完全空仓且无挂单**：`1H` K 线收线后 `+2s` | 若前 `3m` 内刚完成更高优先级唤醒，则顺延跳过本次心跳以节省 Token |
 
-> **关键设计**：`15m` 心跳在空仓时自动降频为 `1H` 心跳，既保证持仓时能敏锐跟踪结构与推进保本损，又能在垃圾横盘时间大幅降低 Token 账单和“手痒乱开单”的概率。
+> **关键设计**：`15m` 心跳在空仓时自动降频为 `1H` 心跳，既保证持仓时能敏锐跟踪结构与推进保本损，又能在垃圾横盘时间大幅降低无效 Token 消耗和“手痒乱开单”的概率。
 
 ---
 
@@ -220,13 +220,13 @@ stateDiagram-v2
 5. **动态风险释放**：当浮盈达到 `>= 1.0R` 或命中 `TP1` 后，积极评估是否将止损推至保本位（覆盖双边手续费）或结构移动止损位，锁住下限风险并释放组合风险预算。
 6. **只做决策与仓位意图，不心算底层下单精度**：AI 给出意图风险比例（`risk_pct`）或期望张数与止损价，最终下单数量、杠杆安全校验与交易精度由确定性硬风控引擎与执行层精确计算。
 
-### 5.3 LLM 多模型路由与 Token 账单统计
+### 5.3 LLM 多模型路由
 
 通过统一 `LLMRouter` 适配器（基于标准 HTTPX / LiteLLM 兼容接口或厂商原生 SDK）实现：
 - 可独立配置 **`chief_trader` 模型**（例如 Claude 3.7/4 Sonnet、GPT-4o/o3、Gemini 2.5 Pro、DeepSeek R1/V3）与 **`helper` 轻量模型**（例如 Gemini Flash、GPT-4o-mini、DeepSeek V3）。
 - 支持 OpenRouter 或任意 OpenAI 兼容 Base URL；同时支持 **`agy_cli`（本地 Antigravity CLI 无头免 Key 模式）**，通过隔离临时目录调用 `agy -p ... --output-format json --json-schema ... --sandbox` 复用本机订阅登录态。
 - 每次调用均强制启用 Structured Outputs / JSON Mode 并经 **Pydantic v2** 严格校验；若 JSON 格式偶发损坏，最多自动带报错提示重试 `1` 次，仍失败则视为 `WAIT_NO_ACTION` 并记录告警。
-- 自动记录每次调用的 `prompt_tokens`、`completion_tokens`、`cached_tokens`、`latency_ms`，按内置模型单价表（后台可自定义单价）累加每日与累计美元成本 `cost_usd`。
+- 自动记录每次调用的 `prompt_tokens`、`completion_tokens`、`cached_tokens`、`latency_ms` 供审计日志排查（不做美元费用计费统计）。
 
 ### 5.4 结构化决策输出 JSON Schema
 
@@ -629,7 +629,7 @@ CREATE TABLE IF NOT EXISTS price_watch_alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_active ON price_watch_alerts(mode, status, symbol);
 
--- 7. AI 决策思考与风控审计日志表 (含 Token 与费用统计)
+-- 7. AI 决策思考与风控审计日志表
 CREATE TABLE IF NOT EXISTS ai_decision_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     mode TEXT NOT NULL,
@@ -645,7 +645,6 @@ CREATE TABLE IF NOT EXISTS ai_decision_logs (
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd REAL NOT NULL DEFAULT 0.0,
     latency_ms INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,                                  -- 'SUCCESS' | 'PARSE_ERROR' | 'API_ERROR'
     created_at TEXT NOT NULL
@@ -718,7 +717,7 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 ### 9.3 轻量级 Web 管理后台 5 个核心视图
 
 严格遵循“**轻量数据后台、不做重型 K 线标图**”的定位，采用 React + Vite + Tailwind CSS + Lucide Icons 构建纯静态 SPA：
-1. **总览控制台**：引擎运行状态灯与快捷按钮（启动 / 暂停开新仓 / 停止 / 手动唤醒 / **红色紧急全平 Kill Switch**）；顶部核心 KPI 卡片（指派本金、当前净值、锁定利润、可用风控预算、今日/累计收益率、Token 账单）；轻量 SVG/Recharts 净值曲线。
+1. **总览控制台**：引擎运行状态灯与快捷按钮（启动 / 暂停开新仓 / 停止 / 手动唤醒 / **红色紧急全平 Kill Switch**）；顶部核心 KPI 卡片（指派本金、当前净值、锁定利润、可用风控预算、今日/累计收益率、回撤与手续费/资费）；轻量 SVG 净值曲线。
 2. **持仓、挂单与剧本**：实时持仓表格（方向、杠杆、均价、标记价、当前止损、强平价、剩余风险 `R`、浮盈亏）；展开可查看 AI 撰写的**交易剧本与最新复核笔记**；下方展示未成交限价埋伏单及 AI 自设的价格唤醒闹钟。
 3. **AI 思考与风控审计日志流**：通过 WebSocket 实时滚动的时间线，直观展示每次唤醒的触发原因、耗时、Token 成本、`market_assessment`、`inner_monologue`（内心独白），以及每个动作在风控网关的徽章状态（`APPROVED` / `CLAMPED` / `REJECTED` 及具体拦截公式结果）。
 4. **历史战绩与复盘账本**：历史交易明细（胜率、盈亏比、平均 R 倍数、累计手续费与资金费率、最大回撤、MAE/MFE），与 AI 自动撰写的复盘经验卡片。
@@ -755,7 +754,7 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 │   │   ├── scheduler/
 │   │   │   └── wakeup_scheduler.py   # 5 级优先队列、防抖冷却、Single-Flight 锁
 │   │   ├── cognitive/
-│   │   │   ├── llm_router.py         # 多模型路由适配器与 Token 账单统计
+│   │   │   ├── llm_router.py         # 多模型路由适配器
 │   │   │   ├── prompts.py            # Chief Trader 与 Helper 系统提示词
 │   │   │   ├── trader_agent.py       # 主操盘手推理编排
 │   │   │   └── reflection_worker.py  # 异步平仓复盘日记生成与检索

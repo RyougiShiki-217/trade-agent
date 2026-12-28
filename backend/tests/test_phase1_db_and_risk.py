@@ -178,12 +178,13 @@ async def test_sqlite_wal_and_repositories(tmp_path: Path) -> None:
             inner_monologue="wait",
             prompt_tokens=1500,
             completion_tokens=200,
-            cost_usd=0.00575,
         )
         assert log_id > 0
-        summary = await repo.get_token_cost_summary(ExecutionMode.PAPER)
-        assert summary["total_tokens"] == 1700
-        assert summary["total_calls"] == 1
+        logs, total = await repo.list_decision_logs(ExecutionMode.PAPER)
+        assert total == 1
+        assert logs[0]["prompt_tokens"] == 1500
+        assert logs[0]["completion_tokens"] == 200
+        assert "cost_usd" not in logs[0]
 
         # Reflection retrieval (latest 3 + up to 2 regime-matched)
         pos.status = PositionStatus.CLOSED

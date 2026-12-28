@@ -156,7 +156,6 @@ async def test_trader_agent_closed_loop_with_mock_llm(tmp_path: Path) -> None:
                     prompt_tokens=1000,
                     completion_tokens=200,
                     cached_tokens=0,
-                    cost_usd=0.0045,
                     latency_ms=120,
                     status="SUCCESS",
                 )
@@ -563,7 +562,6 @@ async def test_anomaly_flash_web_recon_enriches_chief_and_fails_open(tmp_path: P
                     prompt_tokens=200,
                     completion_tokens=60,
                     cached_tokens=0,
-                    cost_usd=0.0,
                     latency_ms=300,
                     status="SUCCESS",
                 )
@@ -579,7 +577,6 @@ async def test_anomaly_flash_web_recon_enriches_chief_and_fails_open(tmp_path: P
                 prompt_tokens=500,
                 completion_tokens=80,
                 cached_tokens=0,
-                cost_usd=0.0,
                 latency_ms=150,
                 status="SUCCESS",
             )

@@ -44,5 +44,5 @@ pytest backend/tests -v
 1. **地区与连通性**：确认服务器 IP 可正常访问 `https://fapi.binance.com/fapi/v1/ping`（返回 `{}`）。若服务器所在地区返回 HTTP `451`，可在 WebUI「系统配置」填入 HTTP / HTTPS / SOCKS5 代理（或设置环境变量 `BINANCE_PROXY`）并点击 **「测试币安连通性」**；该代理仅作用于 CCXT 与币安行情 WebSocket，不影响大模型调用。
 2. **时间同步**：启用 `chrony` 或 `systemd-timesyncd`，保持与 UTC 误差 `< 500ms`，防止币安 `-1021` 错误。
 3. **API Key 最小权限**：币安后台创建 Key 时 **仅开启“读取 + 合约交易”，严禁开启“提现”权限**，并绑定服务器固定 IP 白名单。
-4. **先模拟后实盘**：建议先在本地 `PAPER` 真实盘面模拟模式和/或币安官方统一模拟交易 **`DEMO`（`https://demo.binance.com`）** 稳定运行验证决策风格、CCXT 下单止损链路与 Token 账单，再用小额资金切入 `MAINNET` 实盘。
+4. **先模拟后实盘**：建议先在本地 `PAPER` 真实盘面模拟模式和/或币安官方统一模拟交易 **`DEMO`（`https://demo.binance.com`）** 稳定运行验证决策风格与 CCXT 下单止损链路，再用小额资金切入 `MAINNET` 实盘。
 5. **SQLite 热备**：使用 `sqlite3 data/trade_agent.db ".backup '/backup/trade_agent.db'"` 每日定时备份（勿在运行中直接 `cp` 主库而忽略 `-wal`）。

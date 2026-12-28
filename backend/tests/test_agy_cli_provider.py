@@ -84,8 +84,6 @@ print(json.dumps(envelope, ensure_ascii=False))
         model="gemini-4-carbon",
         base_url=str(mock_agy),
         api_key_enc=None,
-        input_cost_per_1m=0.0,
-        output_cost_per_1m=0.0,
     )
     assert slot.is_keyless and slot.is_configured
 
@@ -98,7 +96,6 @@ print(json.dumps(envelope, ensure_ascii=False))
     assert res.prompt_tokens == 1200
     assert res.completion_tokens == 230  # output_tokens + thinking_tokens
     assert res.cached_tokens == 300
-    assert res.cost_usd == 0.0
 
     captured = json.loads(record_file.read_text(encoding="utf-8"))
     assert captured["headless_env"] == "true"
@@ -145,7 +142,7 @@ print(json.dumps({
         await repo.update_config(
             llm_config=LLMConfig(
                 chief=LLMProviderSlot(provider="agy_cli", model="default", base_url=str(mock_agy), api_key_enc=None),
-                helper=LLMProviderSlot(provider="agy_cli", model="default", base_url=str(mock_agy), api_key_enc=None, input_cost_per_1m=0, output_cost_per_1m=0),
+                helper=LLMProviderSlot(provider="agy_cli", model="default", base_url=str(mock_agy), api_key_enc=None),
             )
         )
         now = utc_now_iso()
@@ -231,8 +228,6 @@ print(json.dumps({
                     "provider": "agy_cli",
                     "model": "gemini-4-carbon",
                     "base_url": str(mock_agy),
-                    "input_cost_per_1m": 0,
-                    "output_cost_per_1m": 0,
                 }
             },
         )

@@ -26,7 +26,7 @@ export function LogsTab({ logs }: { logs: DecisionLog[] }) {
                 <span className="text-dim mono" style={{ fontSize: 12 }}>{l.model_name}</span>
               </div>
               <div className="text-dim mono" style={{ fontSize: 12 }}>
-                {l.latency_ms}ms · ${Number(l.cost_usd || 0).toFixed(5)} · {l.created_at.slice(0, 19).replace("T", " ")}
+                {l.latency_ms}ms · {l.created_at.slice(0, 19).replace("T", " ")}
               </div>
             </div>
             <div className="text-dim" style={{ fontSize: 12, marginBottom: 4 }}>
