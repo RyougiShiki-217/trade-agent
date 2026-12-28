@@ -148,3 +148,9 @@ class TransferType(str, Enum):
 class TransferSource(str, Enum):
     MANUAL = "MANUAL"
     BINANCE_SYNC = "BINANCE_SYNC"
+
+
+class ResetScope(str, Enum):
+    LIVE_LEDGER = "LIVE_LEDGER"
+    ALL_LEDGERS = "ALL_LEDGERS"
+    FACTORY_RESET = "FACTORY_RESET"

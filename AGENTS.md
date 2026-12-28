@@ -86,6 +86,7 @@ backend/tests/
   test_phase4_api_e2e.py         # FastAPI + JWT + WS + Kill Switch + SPA 端到端链路
   test_agy_cli_provider.py       # agy_cli 免 Key 无头模式、旧参数回退与 test-llm 测试
   test_capital_transfers.py      # 出入金账本、NAV/TWR 零稀释、Rule 6 缩放、币安 TRANSFER 幂等同步与模式隔离
+  test_database_reset.py         # 分层数据库重置（LIVE_LEDGER / ALL_LEDGERS / FACTORY_RESET）、优雅排空与持仓拦截
 ```
 
 ---

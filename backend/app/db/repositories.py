@@ -1142,18 +1142,52 @@ class Repository:
 
     # ── Maintenance / Reset ──────────────────────────────────────────────────
 
+    async def reset_mode_ledger(self, mode: ExecutionMode) -> None:
+        """Delete all ledger/log records for a single execution mode in FK-safe order."""
+        m = mode.value
+        await self.db.conn.execute("DELETE FROM trade_reflections WHERE mode = ?", (m,))
+        await self.db.conn.execute("DELETE FROM orders WHERE mode = ?", (m,))
+        await self.db.conn.execute("DELETE FROM positions WHERE mode = ?", (m,))
+        await self.db.conn.execute("DELETE FROM trade_theses WHERE mode = ?", (m,))
+        await self.db.conn.execute("DELETE FROM price_watch_alerts WHERE mode = ?", (m,))
+        await self.db.conn.execute("DELETE FROM equity_snapshots WHERE mode = ?", (m,))
+        await self.db.conn.execute("DELETE FROM capital_transfers WHERE mode = ?", (m,))
+        await self.db.conn.execute("DELETE FROM ai_decision_logs WHERE mode = ?", (m,))
+        if mode == ExecutionMode.PAPER:
+            await self.db.conn.execute("UPDATE system_config SET last_funding_slot = NULL WHERE id = 1")
+        await self.db.conn.commit()
+
     async def reset_paper_data(self) -> None:
         """Delete all PAPER mode ledger records cleanly."""
-        await self.db.conn.execute("DELETE FROM trade_reflections WHERE mode = 'PAPER'")
-        await self.db.conn.execute("DELETE FROM orders WHERE mode = 'PAPER'")
-        await self.db.conn.execute("DELETE FROM positions WHERE mode = 'PAPER'")
-        await self.db.conn.execute("DELETE FROM trade_theses WHERE mode = 'PAPER'")
-        await self.db.conn.execute("DELETE FROM price_watch_alerts WHERE mode = 'PAPER'")
-        await self.db.conn.execute("DELETE FROM equity_snapshots WHERE mode = 'PAPER'")
-        await self.db.conn.execute("DELETE FROM capital_transfers WHERE mode = 'PAPER'")
-        await self.db.conn.execute("DELETE FROM ai_decision_logs WHERE mode = 'PAPER'")
+        await self.reset_mode_ledger(ExecutionMode.PAPER)
+
+    async def reset_all_ledgers(self) -> None:
+        """Delete all PAPER and LIVE ledger/log records while preserving system_config."""
+        await self.db.conn.execute("DELETE FROM trade_reflections")
+        await self.db.conn.execute("DELETE FROM orders")
+        await self.db.conn.execute("DELETE FROM positions")
+        await self.db.conn.execute("DELETE FROM trade_theses")
+        await self.db.conn.execute("DELETE FROM price_watch_alerts")
+        await self.db.conn.execute("DELETE FROM equity_snapshots")
+        await self.db.conn.execute("DELETE FROM capital_transfers")
+        await self.db.conn.execute("DELETE FROM ai_decision_logs")
         await self.db.conn.execute("UPDATE system_config SET last_funding_slot = NULL WHERE id = 1")
         await self.db.conn.commit()
+
+    async def factory_reset_database(self) -> None:
+        """Wipe all 10 tables in FK-safe order and re-seed default system_config + capital_accounts."""
+        await self.db.conn.execute("DELETE FROM trade_reflections")
+        await self.db.conn.execute("DELETE FROM orders")
+        await self.db.conn.execute("DELETE FROM positions")
+        await self.db.conn.execute("DELETE FROM trade_theses")
+        await self.db.conn.execute("DELETE FROM price_watch_alerts")
+        await self.db.conn.execute("DELETE FROM equity_snapshots")
+        await self.db.conn.execute("DELETE FROM capital_transfers")
+        await self.db.conn.execute("DELETE FROM ai_decision_logs")
+        await self.db.conn.execute("DELETE FROM capital_accounts")
+        await self.db.conn.execute("DELETE FROM system_config")
+        await self.db.conn.commit()
+        await self.db.reseed_defaults()
 
     async def prune_old_records(self, retention_days: int = 90) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()

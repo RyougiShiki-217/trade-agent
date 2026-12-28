@@ -758,6 +758,7 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 | `POST` | `/api/capital/sync-binance` | 立即从币安 `/fapi/v1/income` (`TRANSFER`) 幂等同步实盘 USDT 出入金 |
 | `POST` | `/api/capital/init-from-binance` | 实盘空账本一键对齐币安合约钱包余额并锚定同步水位 |
 | `GET` | `/api/capital/transfers?page=1` | 分页查询当前模式的资金划转流水 |
+| `POST` | `/api/database/reset` | 分层数据库重置（`LIVE_LEDGER` / `ALL_LEDGERS` / `FACTORY_RESET`，需 `confirm: "RESET"`，优雅停机等待在途任务后直接清理，无本地备份） |
 | `WS` | `/ws/stream` | 实时向前端推送：引擎状态、实时持仓浮盈亏、最新日志条目、风控告警（带 JWT 鉴权） |
 
 ### 9.3 轻量级 Web 管理后台 5 个核心视图

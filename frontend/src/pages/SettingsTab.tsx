@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { RefreshCcw, Save } from "lucide-react";
+import { AlertTriangle, RefreshCcw, Save } from "lucide-react";
 import { apiFetch } from "../api";
 
 const DEFAULT_AGY_MODELS: { id: string; label: string }[] = [
@@ -78,6 +78,11 @@ export function SettingsTab({
   const [testingBinance, setTestingBinance] = useState(false);
   const [newPwd, setNewPwd] = useState("");
   const [saving, setSaving] = useState(false);
+  const [resetScope, setResetScope] = useState<"LIVE_LEDGER" | "ALL_LEDGERS" | "FACTORY_RESET" | null>(null);
+  const [resetConfirm, setResetConfirm] = useState("");
+  const [resetPrincipal, setResetPrincipal] = useState("");
+  const [allowOpenLive, setAllowOpenLive] = useState(false);
+  const [resettingDb, setResettingDb] = useState(false);
   const [dirty, setDirty] = useState(false);
   const syncedUpdatedAtRef = useRef<string>(config.updated_at);
   const [testingRole, setTestingRole] = useState<"chief" | "helper" | null>(null);
@@ -302,6 +307,52 @@ export function SettingsTab({
       await onSaved();
     } catch (err: any) {
       onToast(`重置失败: ${err.message}`);
+    }
+  };
+
+  const openResetModal = (scope: "LIVE_LEDGER" | "ALL_LEDGERS" | "FACTORY_RESET") => {
+    setResetScope(scope);
+    setResetConfirm("");
+    setResetPrincipal("");
+    setAllowOpenLive(false);
+  };
+
+  const executeDatabaseReset = async () => {
+    if (!resetScope || resetConfirm !== "RESET") return;
+    setResettingDb(true);
+    try {
+      const payload: Record<string, any> = {
+        scope: resetScope,
+        confirm: "RESET",
+        allow_open_live_positions: allowOpenLive,
+      };
+      if (resetScope !== "FACTORY_RESET" && resetPrincipal.trim()) {
+        const parsed = Number(resetPrincipal);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          onToast("重置后的初始本金必须大于 0");
+          setResettingDb(false);
+          return;
+        }
+        payload.principal_usdt = parsed;
+      }
+      const res = await apiFetch<{ ok: boolean; requires_setup?: boolean }>("/api/database/reset", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      setResetScope(null);
+      setResetConfirm("");
+      if (res.requires_setup) {
+        onToast("已恢复出厂设置，请重新初始化管理员密码");
+      } else if (resetScope === "LIVE_LEDGER") {
+        onToast("已清空实盘（LIVE）账本并保持系统配置不变");
+      } else {
+        onToast("已清空全部交易账本并保持系统配置不变");
+      }
+      await onSaved();
+    } catch (err: any) {
+      onToast(`数据库重置失败: ${err.message}`);
+    } finally {
+      setResettingDb(false);
     }
   };
 
@@ -713,7 +764,7 @@ export function SettingsTab({
         </div>
       </div>
 
-      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 16 }}>
         <button className="btn btn-primary" disabled={saving} onClick={saveAll}>
           <Save size={15} /> {saving ? "保存中..." : "保存全部配置"}
         </button>
@@ -723,6 +774,120 @@ export function SettingsTab({
           </span>
         )}
       </div>
+
+      <div className="card" style={{ borderColor: "rgba(239, 68, 68, 0.4)" }}>
+        <div className="card-title" style={{ color: "#fca5a5" }}>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <AlertTriangle size={15} /> 危险操作 · 数据库重置（不保留本地备份）
+          </span>
+        </div>
+        <div className="text-dim" style={{ fontSize: 12, marginBottom: 12, lineHeight: 1.6 }}>
+          执行前系统会先优雅停机并阻塞等待所有在途 AI 推理/网络请求结束，随后直接清理对应数据并压缩 SQLite 文件，不保留本地备份文件。
+        </div>
+        <div className="btn-group">
+          <button
+            type="button"
+            className="btn btn-danger"
+            onClick={() => openResetModal("LIVE_LEDGER")}
+          >
+            仅重置实盘 (LIVE) 账本
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            onClick={() => openResetModal("ALL_LEDGERS")}
+          >
+            清空全部交易账本 (PAPER + LIVE)
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger-solid"
+            onClick={() => openResetModal("FACTORY_RESET")}
+          >
+            恢复出厂设置（重置整库）
+          </button>
+        </div>
+      </div>
+
+      {resetScope && (
+        <div className="modal-backdrop">
+          <div className="modal">
+            <h3 style={{ marginTop: 0, color: "#fca5a5" }}>
+              {resetScope === "LIVE_LEDGER"
+                ? "确认仅重置实盘（LIVE）账本？"
+                : resetScope === "ALL_LEDGERS"
+                  ? "确认清空全部交易账本（PAPER + LIVE）？"
+                  : "确认恢复出厂设置（重置整库）？"}
+            </h3>
+            <p className="text-dim" style={{ fontSize: 12, lineHeight: 1.6 }}>
+              {resetScope === "LIVE_LEDGER" &&
+                "将清空 LIVE 模式（含 Demo 与主网共用）的持仓、订单、剧本、复盘、AI 日志、净值曲线与出入金流水；保留登录密码、大模型、币安 Key、代理、风控参数与 PAPER 模拟盘数据。"}
+              {resetScope === "ALL_LEDGERS" &&
+                "将清空 PAPER 与 LIVE 两个模式的全部交易、持仓、订单、剧本、复盘、AI 日志、净值曲线与出入金流水；保留登录密码、大模型、币安 Key、代理与风控参数。"}
+              {resetScope === "FACTORY_RESET" &&
+                "将清空全部 10 张数据库表（含管理员密码、大模型配置、币安 Key、代理与全部交易数据），重置后立即退出登录并回到首次部署设置密码界面。"}
+            </p>
+            <p className="badge badge-amber" style={{ display: "block", marginBottom: 12, padding: "6px 10px", whiteSpace: "normal", lineHeight: 1.5 }}>
+              不可逆操作：不保留本地备份文件；提交后会先等待所有在途 AI 与网络任务完成再执行清理。
+            </p>
+
+            {resetScope !== "FACTORY_RESET" && (
+              <div className="field" style={{ marginBottom: 12 }}>
+                <label>重置后初始本金 (USDT，留空保持当前本金)</label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={resetPrincipal}
+                  onChange={(e) => setResetPrincipal(e.target.value)}
+                  placeholder="例如：50（留空则保持不变）"
+                />
+              </div>
+            )}
+
+            <label style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12, color: "var(--text-dim)", marginBottom: 12, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={allowOpenLive}
+                onChange={(e) => setAllowOpenLive(e.target.checked)}
+                style={{ marginTop: 2 }}
+              />
+              <span>若实盘存在本地未平仓记录，仍强制清空（仅在交易所已手动平仓或清理 Demo 测试数据时勾选）</span>
+            </label>
+
+            <div className="field" style={{ marginBottom: 14 }}>
+              <label>请输入 <strong>RESET</strong> 确认执行</label>
+              <input
+                value={resetConfirm}
+                onChange={(e) => setResetConfirm(e.target.value)}
+                placeholder="输入 RESET"
+              />
+            </div>
+
+            <div className="btn-group" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={resettingDb}
+                onClick={() => {
+                  setResetScope(null);
+                  setResetConfirm("");
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger-solid"
+                disabled={resetConfirm !== "RESET" || resettingDb}
+                onClick={executeDatabaseReset}
+              >
+                {resettingDb ? "等待在途任务并重置中..." : "确认重置"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

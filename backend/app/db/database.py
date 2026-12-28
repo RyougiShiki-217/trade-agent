@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -10,6 +11,8 @@ import aiosqlite
 
 from app.config import get_db_path
 from app.domain.models import LLMConfig, RiskParams, utc_now_iso
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS system_config (
@@ -353,6 +356,26 @@ class Database:
                 now,
             ),
         )
+
+    async def reseed_defaults(self) -> None:
+        """Re-seed default system_config and capital_accounts rows (used after factory reset)."""
+        await self._seed_default_config()
+        await self._seed_capital_accounts()
+        await self.conn.commit()
+
+    async def compact(self) -> None:
+        """Flush WAL and reclaim freed disk pages after large deletes."""
+        await self.conn.commit()
+        try:
+            await self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except Exception as exc:
+            logger.warning("WAL checkpoint failed during compact: %s", exc)
+        if str(self.db_path) != ":memory:":
+            try:
+                await self.conn.execute("VACUUM;")
+                await self.conn.commit()
+            except Exception as exc:
+                logger.warning("SQLite VACUUM skipped during compact: %s", exc)
 
     async def close(self) -> None:
         if self._conn is not None:

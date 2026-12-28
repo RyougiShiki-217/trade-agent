@@ -35,6 +35,7 @@ from app.domain.enums import (
     EngineState,
     ExecutionMode,
     OrderPurpose,
+    ResetScope,
     StrategyStyle,
     ThesisStatus,
     TransferType,
@@ -934,6 +935,38 @@ async def paper_reset(
 ) -> dict[str, Any]:
     p0 = D(body.principal_usdt) if body.principal_usdt is not None else None
     return await _orch(request).reset_paper(p0)
+
+
+class DatabaseResetBody(BaseModel):
+    scope: Literal["LIVE_LEDGER", "ALL_LEDGERS", "FACTORY_RESET"]
+    confirm: str
+    principal_usdt: float | None = Field(default=None, gt=0)
+    allow_open_live_positions: bool = False
+
+
+@router.post("/api/database/reset")
+async def database_reset(
+    body: DatabaseResetBody,
+    request: Request,
+    response: Response,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    if body.confirm != "RESET":
+        raise HTTPException(
+            status_code=400,
+            detail='请传入 {"confirm": "RESET"} 确认执行数据库重置',
+        )
+    try:
+        res = await _orch(request).reset_database(
+            ResetScope(body.scope),
+            new_principal=D(body.principal_usdt) if body.principal_usdt is not None else None,
+            allow_open_live_positions=body.allow_open_live_positions,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if res.get("requires_setup"):
+        response.delete_cookie(COOKIE_NAME)
+    return res
 
 
 # ── Capital Transfers & Binance Sync ─────────────────────────────────────────

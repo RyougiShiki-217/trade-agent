@@ -28,6 +28,7 @@ from app.domain.enums import (
     ExecutionMode,
     HazardLevel,
     OrderPurpose,
+    ResetScope,
     ThesisStatus,
     TransferSource,
     TransferType,
@@ -413,6 +414,132 @@ class TradingOrchestrator:
             )
             await self.record_equity_snapshot()
         return {"ok": True, "principal_usdt": float(p0)}
+
+    async def reset_database(
+        self,
+        scope: ResetScope,
+        *,
+        new_principal: Decimal | None = None,
+        allow_open_live_positions: bool = False,
+    ) -> dict[str, Any]:
+        """Tiered database reset with graceful drain and live open-position guard."""
+        if new_principal is not None and D(new_principal) <= Decimal("0"):
+            raise ValueError("重置后的初始本金必须大于 0")
+
+        live_open = await self.repo.list_open_positions(ExecutionMode.LIVE)
+        if live_open and not allow_open_live_positions:
+            syms = ", ".join(p.symbol for p in live_open)
+            raise ValueError(
+                f"检测到实盘存在 {len(live_open)} 笔未平仓持仓（{syms}），"
+                "请先平仓后再重置，或勾选强制忽略本地持仓记录"
+            )
+
+        await self.repo.update_config(engine_state=EngineState.STOPPED, cooldown_until=None)
+        await self._drain_inflight_tasks()
+
+        async with self.scheduler.execution_lock():
+            cfg = await self.repo.get_config()
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+            if scope == ResetScope.LIVE_LEDGER:
+                live_old = await self.repo.get_capital_account(ExecutionMode.LIVE)
+                p_live = D(new_principal) if new_principal is not None else live_old.principal_usdt
+                await self.repo.reset_mode_ledger(ExecutionMode.LIVE)
+                fresh_live = CapitalAccount(
+                    mode=ExecutionMode.LIVE,
+                    principal_usdt=p_live,
+                    withdrawn_profit_usdt=Decimal("0"),
+                    nav_shares=p_live,
+                    hwm_equity_usdt=p_live,
+                    day_start_equity_usdt=p_live,
+                    day_start_date_utc=today,
+                    last_transfer_sync_ms=None,
+                )
+                await self.repo.upsert_capital_account(
+                    fresh_live, mirror_to_config=(cfg.execution_mode == ExecutionMode.LIVE)
+                )
+                self.live_broker._balance_cache = None
+                await self.db.compact()
+                if cfg.execution_mode == ExecutionMode.LIVE:
+                    try:
+                        await self.record_equity_snapshot()
+                    except Exception as exc:
+                        logger.warning("Post-reset LIVE snapshot skipped: %s", exc)
+                await self._emit("engine_state", {"state": "STOPPED", "mode": cfg.execution_mode.value})
+                return {
+                    "ok": True,
+                    "scope": scope.value,
+                    "requires_setup": False,
+                    "principal_usdt": float(p_live),
+                }
+
+            if scope == ResetScope.ALL_LEDGERS:
+                paper_old = await self.repo.get_capital_account(ExecutionMode.PAPER)
+                live_old = await self.repo.get_capital_account(ExecutionMode.LIVE)
+                p_paper = D(new_principal) if new_principal is not None else paper_old.principal_usdt
+                p_live = D(new_principal) if new_principal is not None else live_old.principal_usdt
+                await self.repo.reset_all_ledgers()
+                fresh_paper = CapitalAccount(
+                    mode=ExecutionMode.PAPER,
+                    principal_usdt=p_paper,
+                    withdrawn_profit_usdt=Decimal("0"),
+                    nav_shares=p_paper,
+                    hwm_equity_usdt=p_paper,
+                    day_start_equity_usdt=p_paper,
+                    day_start_date_utc=today,
+                    last_transfer_sync_ms=None,
+                )
+                fresh_live = CapitalAccount(
+                    mode=ExecutionMode.LIVE,
+                    principal_usdt=p_live,
+                    withdrawn_profit_usdt=Decimal("0"),
+                    nav_shares=p_live,
+                    hwm_equity_usdt=p_live,
+                    day_start_equity_usdt=p_live,
+                    day_start_date_utc=today,
+                    last_transfer_sync_ms=None,
+                )
+                await self.repo.upsert_capital_account(
+                    fresh_paper, mirror_to_config=(cfg.execution_mode == ExecutionMode.PAPER)
+                )
+                await self.repo.upsert_capital_account(
+                    fresh_live, mirror_to_config=(cfg.execution_mode == ExecutionMode.LIVE)
+                )
+                self.paper_broker._pending_entry_meta.clear()
+                self.paper_broker._last_funding_slot = None
+                self.live_broker._balance_cache = None
+                await self.db.compact()
+                try:
+                    await self.record_equity_snapshot()
+                except Exception as exc:
+                    logger.warning("Post-reset snapshot skipped: %s", exc)
+                await self._emit("engine_state", {"state": "STOPPED", "mode": cfg.execution_mode.value})
+                return {
+                    "ok": True,
+                    "scope": scope.value,
+                    "requires_setup": False,
+                }
+
+            if scope == ResetScope.FACTORY_RESET:
+                await self.live_broker.close()
+                self.paper_broker._pending_entry_meta.clear()
+                self.paper_broker._last_funding_slot = None
+                self._active_mode = ExecutionMode.PAPER
+                await self.repo.factory_reset_database()
+                await self.db.compact()
+                await self.apply_network_config()
+                try:
+                    await self.record_equity_snapshot()
+                except Exception as exc:
+                    logger.warning("Post-factory-reset snapshot skipped: %s", exc)
+                await self._emit("engine_state", {"state": "STOPPED", "mode": ExecutionMode.PAPER.value})
+                return {
+                    "ok": True,
+                    "scope": scope.value,
+                    "requires_setup": True,
+                }
+
+            raise ValueError(f"不支持的重置范围: {scope}")
 
     # ── Capital Transfers & Binance Sync ─────────────────────────────────────
 
