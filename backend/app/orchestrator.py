@@ -8,7 +8,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal
 from typing import Any, Awaitable, Callable
 
 from app.cognitive.llm_router import LLMRouter
@@ -361,10 +361,14 @@ class TradingOrchestrator:
             await self.live_broker.initialize(cfg.whitelist_symbols)
         else:
             await self.paper_broker.initialize(cfg.whitelist_symbols)
+        cfg = await self.repo.update_config(
+            execution_mode=target_mode,
+            engine_state=EngineState.STOPPED,
+        )
+        if target_mode == ExecutionMode.LIVE and self._has_live_exchange_access(cfg):
+            await self.sync_live_transfers(raise_on_error=False)
         target_acc = await self.repo.get_capital_account(target_mode)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        if target_mode == ExecutionMode.LIVE and target_acc.last_transfer_sync_ms is None:
-            target_acc.last_transfer_sync_ms = int(time.time() * 1000)
         if target_acc.day_start_date_utc != today:
             bal = await self.current_broker_sync().get_account_balance()
             eq = self.risk_engine.compute_equity_state(
@@ -404,6 +408,7 @@ class TradingOrchestrator:
             day_start_equity_usdt=p0,
             day_start_date_utc=today,
             last_transfer_sync_ms=None,
+            sync_floor_ms=None,
         )
         await self.repo.upsert_capital_account(
             fresh_paper, mirror_to_config=(cfg.execution_mode == ExecutionMode.PAPER)
@@ -455,6 +460,7 @@ class TradingOrchestrator:
                     day_start_equity_usdt=p_live,
                     day_start_date_utc=today,
                     last_transfer_sync_ms=None,
+                    sync_floor_ms=None,
                 )
                 await self.repo.upsert_capital_account(
                     fresh_live, mirror_to_config=(cfg.execution_mode == ExecutionMode.LIVE)
@@ -489,6 +495,7 @@ class TradingOrchestrator:
                     day_start_equity_usdt=p_paper,
                     day_start_date_utc=today,
                     last_transfer_sync_ms=None,
+                    sync_floor_ms=None,
                 )
                 fresh_live = CapitalAccount(
                     mode=ExecutionMode.LIVE,
@@ -499,6 +506,7 @@ class TradingOrchestrator:
                     day_start_equity_usdt=p_live,
                     day_start_date_utc=today,
                     last_transfer_sync_ms=None,
+                    sync_floor_ms=None,
                 )
                 await self.repo.upsert_capital_account(
                     fresh_paper, mirror_to_config=(cfg.execution_mode == ExecutionMode.PAPER)
@@ -553,93 +561,27 @@ class TradingOrchestrator:
             and bool(cfg.binance_api_secret_enc)
         )
 
-    @staticmethod
-    def _compute_pending_entry_margin(
-        open_orders: list[Any], default_max_leverage: int
-    ) -> Decimal:
-        total = Decimal("0")
-        for o in open_orders:
-            if o.order_purpose == OrderPurpose.ENTRY and o.requested_price is not None:
-                rem_qty = max(Decimal("0"), o.qty - o.filled_qty)
-                lev = int(o.leverage) if o.leverage and o.leverage > 0 else max(1, default_max_leverage)
-                total += (o.requested_price * rem_qty) / Decimal(lev)
-        return total
-
-    @classmethod
-    def _compute_max_withdrawable(
-        cls,
-        acc: CapitalAccount,
-        bal: Any,
-        open_orders: list[Any],
-        default_max_leverage: int,
-    ) -> tuple[Decimal, Decimal]:
-        """Return (max_withdrawable_usdt, pending_entry_margin_usdt) in Decimal."""
-        wallet = acc.principal_usdt + (bal.realized_pnl - acc.withdrawn_profit_usdt)
-        pending_margin = cls._compute_pending_entry_margin(open_orders, default_max_leverage)
-        used_total = bal.used_margin + pending_margin
-        unrealized_loss_buf = max(Decimal("0"), -bal.unrealized_pnl)
-        safety_cushion = (
-            used_total * Decimal("0.05") if used_total > Decimal("0") else Decimal("0")
-        )
-        min_residual = Decimal("1")
-        max_w = wallet - used_total - unrealized_loss_buf - safety_cushion - min_residual
-        return max(Decimal("0"), max_w.quantize(Decimal("0.01"), rounding=ROUND_DOWN)), pending_margin
-
     async def get_capital_status(self, *, refresh_exchange: bool = True) -> dict[str, Any]:
         cfg = await self.repo.get_config()
         mode = cfg.execution_mode
         acc = await self.repo.get_capital_account(mode)
+        if (
+            mode == ExecutionMode.LIVE
+            and acc.last_transfer_sync_ms is None
+            and self._has_live_exchange_access(cfg)
+            and not self.scheduler.execution_lock().locked()
+        ):
+            await self.sync_live_transfers(raise_on_error=False)
+            acc = await self.repo.get_capital_account(mode)
+
+        if mode == ExecutionMode.LIVE and refresh_exchange and self._has_live_exchange_access(cfg):
+            self.live_broker._balance_cache = None
+
         broker = self.current_broker_sync()
+        bal = await broker.get_account_balance()
+        ex_wallet = bal.exchange_wallet_balance
+        ex_avail = bal.available_balance if ex_wallet is not None else None
 
-        ex_wallet: Decimal | None = None
-        ex_avail: Decimal | None = None
-        if mode == ExecutionMode.LIVE and self._has_live_exchange_access(cfg):
-            try:
-                ex_avail, ex_wallet = await self.live_broker.fetch_exchange_usdt_balances(
-                    force_refresh=refresh_exchange
-                )
-            except Exception as exc:
-                logger.warning("Failed to refresh Binance wallet balance for capital status: %s", exc)
-            realized, unrealized, fees, funding = await self.repo.get_aggregate_pnl(ExecutionMode.LIVE)
-            open_pos = await self.repo.list_open_positions(ExecutionMode.LIVE)
-            used_margin = sum((p.margin_used_usdt for p in open_pos), Decimal("0"))
-            from app.domain.models import AccountBalance
-
-            bal = AccountBalance(
-                total_wallet_balance=acc.principal_usdt + (realized - acc.withdrawn_profit_usdt),
-                available_balance=ex_avail or Decimal("0"),
-                used_margin=used_margin,
-                unrealized_pnl=unrealized,
-                realized_pnl=realized,
-                fees_paid=fees,
-                funding_paid=funding,
-                exchange_wallet_balance=ex_wallet,
-            )
-        elif mode == ExecutionMode.LIVE:
-            realized, unrealized, fees, funding = await self.repo.get_aggregate_pnl(ExecutionMode.LIVE)
-            open_pos = await self.repo.list_open_positions(ExecutionMode.LIVE)
-            used_margin = sum((p.margin_used_usdt for p in open_pos), Decimal("0"))
-            from app.domain.models import AccountBalance
-
-            wallet = acc.principal_usdt + (realized - acc.withdrawn_profit_usdt)
-            bal = AccountBalance(
-                total_wallet_balance=wallet,
-                available_balance=max(Decimal("0"), wallet - used_margin),
-                used_margin=used_margin,
-                unrealized_pnl=unrealized,
-                realized_pnl=realized,
-                fees_paid=fees,
-                funding_paid=funding,
-                exchange_wallet_balance=None,
-            )
-        else:
-            bal = await broker.get_account_balance()
-            ex_wallet = bal.exchange_wallet_balance
-
-        open_orders = await self.repo.list_open_orders(mode)
-        max_w, pending_margin = self._compute_max_withdrawable(
-            acc, bal, open_orders, cfg.risk_params.max_leverage
-        )
         eq = self.risk_engine.compute_equity_state(
             acc.principal_usdt,
             bal.realized_pnl,
@@ -667,9 +609,7 @@ class TradingOrchestrator:
             "total_deposited_usdt": round(float(total_dep), 2),
             "total_withdrawn_usdt": round(float(total_wd), 2),
             "net_contributed_usdt": round(float(eq.principal_usdt - acc.withdrawn_profit_usdt), 2),
-            "max_withdrawable_usdt": round(float(max_w), 2),
             "used_margin_usdt": round(float(bal.used_margin), 2),
-            "pending_entry_margin_usdt": round(float(pending_margin), 2),
             "has_ledger_activity": has_act,
             "exchange_wallet_balance_usdt": (
                 round(float(ex_wallet), 2) if ex_wallet is not None else None
@@ -678,6 +618,7 @@ class TradingOrchestrator:
                 round(float(ex_avail), 2) if ex_avail is not None else None
             ),
             "last_transfer_sync_ms": acc.last_transfer_sync_ms if mode == ExecutionMode.LIVE else None,
+            "sync_floor_ms": acc.sync_floor_ms if mode == ExecutionMode.LIVE else None,
         }
 
     async def _apply_transfer_unlocked(
@@ -690,6 +631,9 @@ class TradingOrchestrator:
         exchange_tran_id: str | None = None,
         note: str = "",
         created_at: str | None = None,
+        realized_pnl_override: Decimal | None = None,
+        unrealized_pnl_override: Decimal | None = None,
+        record_snapshot: bool = True,
     ) -> CapitalTransfer:
         amt = D(amount_usdt)
         if amt <= Decimal("0"):
@@ -699,57 +643,11 @@ class TradingOrchestrator:
 
         cfg = await self.repo.get_config()
         acc = await self.repo.get_capital_account(mode)
-        realized, unrealized, fees, funding = await self.repo.get_aggregate_pnl(mode)
+        realized_db, unrealized_db, _, _ = await self.repo.get_aggregate_pnl(mode)
+        realized = realized_pnl_override if realized_pnl_override is not None else realized_db
+        unrealized = unrealized_pnl_override if unrealized_pnl_override is not None else unrealized_db
         open_positions = await self.repo.list_open_positions(mode)
-        open_orders = await self.repo.list_open_orders(mode)
         used_margin = sum((p.margin_used_usdt for p in open_positions), Decimal("0"))
-        wallet_before = acc.principal_usdt + (realized - acc.withdrawn_profit_usdt)
-
-        from app.domain.models import AccountBalance
-
-        bal_like = AccountBalance(
-            total_wallet_balance=wallet_before,
-            available_balance=max(Decimal("0"), wallet_before - used_margin),
-            used_margin=used_margin,
-            unrealized_pnl=unrealized,
-            realized_pnl=realized,
-            fees_paid=fees,
-            funding_paid=funding,
-        )
-        max_w, _ = self._compute_max_withdrawable(
-            acc, bal_like, open_orders, cfg.risk_params.max_leverage
-        )
-
-        # Manual safety validations (auto-synced Binance records reflect actual exchange state)
-        if source == TransferSource.MANUAL:
-            if transfer_type == TransferType.DEPOSIT and mode == ExecutionMode.LIVE:
-                if self._has_live_exchange_access(cfg):
-                    _, ex_wallet = await self.live_broker.fetch_exchange_usdt_balances(
-                        force_refresh=True
-                    )
-                    wallet_after = wallet_before + amt
-                    if wallet_after > ex_wallet + Decimal("0.01"):
-                        raise ValueError(
-                            f"入金后账本余额 ({wallet_after:.2f} USDT) 超过币安真实合约钱包余额 "
-                            f"({ex_wallet:.2f} USDT)，请先在币安完成划转"
-                        )
-            elif transfer_type == TransferType.WITHDRAW:
-                if amt > max_w:
-                    raise ValueError(
-                        f"出金金额 {amt:.2f} USDT 超过当前最大可提金额 {max_w:.2f} USDT"
-                        "（已扣除持仓/挂单保证金、浮亏、5% 安全垫与 1 USDT 留存余量）"
-                    )
-        elif transfer_type == TransferType.WITHDRAW and amt > max_w:
-            await self._emit(
-                "alert",
-                {
-                    "level": "WARNING",
-                    "message": (
-                        f"币安已同步出金 {amt:.2f} USDT（超出安全垫上限 {max_w:.2f} USDT），"
-                        "请注意核查保证金安全！"
-                    ),
-                },
-            )
 
         today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         res = self.risk_engine.apply_transfer_accounting(
@@ -767,9 +665,17 @@ class TradingOrchestrator:
             today_utc=today_utc,
         )
 
-        if source == TransferSource.MANUAL and transfer_type == TransferType.WITHDRAW:
-            if D(res["equity_after"]) < Decimal("1"):
-                raise ValueError("出金后总权益不得低于 1.00 USDT")
+        if transfer_type == TransferType.WITHDRAW and D(res["equity_after"]) < used_margin:
+            await self._emit(
+                "alert",
+                {
+                    "level": "WARNING",
+                    "message": (
+                        f"币安已同步出金 {amt:.2f} USDT，出金后总权益 {D(res['equity_after']):.2f} USDT "
+                        f"低于当前持仓保证金 {used_margin:.2f} USDT，请注意核查保证金安全！"
+                    ),
+                },
+            )
 
         acc.principal_usdt = D(res["principal_after"])
         acc.withdrawn_profit_usdt = D(res["withdrawn_profit_after"])
@@ -802,7 +708,7 @@ class TradingOrchestrator:
         if mode == ExecutionMode.LIVE:
             self.live_broker._balance_cache = None
 
-        if cfg.execution_mode == mode:
+        if record_snapshot and cfg.execution_mode == mode:
             try:
                 await self.record_equity_snapshot()
             except Exception as exc:
@@ -823,21 +729,197 @@ class TradingOrchestrator:
         )
         return transfer
 
-    async def record_capital_transfer(
-        self,
-        transfer_type: TransferType,
-        amount_usdt: Decimal,
-        note: str = "",
-    ) -> CapitalTransfer:
+    async def _sync_live_transfers_unlocked(self, *, raise_on_error: bool = False) -> dict[str, Any]:
         cfg = await self.repo.get_config()
-        async with self.scheduler.execution_lock():
-            return await self._apply_transfer_unlocked(
-                mode=cfg.execution_mode,
-                transfer_type=transfer_type,
-                amount_usdt=D(amount_usdt),
-                source=TransferSource.MANUAL,
-                note=note,
+        if cfg.execution_mode != ExecutionMode.LIVE:
+            return {"synced": 0, "items": []}
+        if not self._has_live_exchange_access(cfg):
+            if raise_on_error:
+                raise RuntimeError("实盘模式未配置币安 API Key / Secret 或处于离线模式")
+            return {"synced": 0, "items": []}
+
+        try:
+            acc = await self.repo.get_capital_account(ExecutionMode.LIVE)
+            ex_avail, ex_wallet, ex_unrealized = await self.live_broker.fetch_exchange_usdt_snapshot(
+                force_refresh=True
             )
+            now_ms = await self.live_broker.get_server_time_ms()
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+            # Branch 1: Not yet bootstrapped / anchored
+            if acc.last_transfer_sync_ms is None:
+                has_act = await self.repo.has_ledger_activity(ExecutionMode.LIVE)
+                recent_rows: list[dict[str, Any]] = []
+                try:
+                    recent_rows = await self.live_broker.fetch_transfer_incomes(
+                        since_ms=max(0, now_ms - 300_000)
+                    )
+                except Exception as exc:
+                    logger.debug("Initial recent transfer probe skipped: %s", exc)
+                floor_ms = max([now_ms] + [int(r["time_ms"]) for r in recent_rows])
+
+                if not has_act:
+                    if ex_wallet <= Decimal("0"):
+                        acc.principal_usdt = Decimal("0")
+                        acc.withdrawn_profit_usdt = Decimal("0")
+                        acc.nav_shares = Decimal("0")
+                        acc.hwm_equity_usdt = Decimal("0")
+                        acc.day_start_equity_usdt = Decimal("0")
+                        acc.day_start_date_utc = today
+                        acc.last_transfer_sync_ms = None
+                        acc.sync_floor_ms = None
+                        await self.repo.upsert_capital_account(acc, mirror_to_config=True)
+                        return {
+                            "synced": 0,
+                            "bootstrapped": False,
+                            "waiting_for_funds": True,
+                            "principal_usdt": 0.0,
+                            "exchange_wallet_balance_usdt": 0.0,
+                            "items": [],
+                        }
+                    boot_acc = CapitalAccount(
+                        mode=ExecutionMode.LIVE,
+                        principal_usdt=ex_wallet,
+                        withdrawn_profit_usdt=Decimal("0"),
+                        nav_shares=ex_wallet,
+                        hwm_equity_usdt=ex_wallet,
+                        day_start_equity_usdt=ex_wallet,
+                        day_start_date_utc=today,
+                        last_transfer_sync_ms=floor_ms,
+                        sync_floor_ms=floor_ms,
+                    )
+                    await self.repo.upsert_capital_account(boot_acc, mirror_to_config=True)
+                    try:
+                        await self.record_equity_snapshot()
+                    except Exception as exc:
+                        logger.warning("Post-bootstrap snapshot failed: %s", exc)
+                    await self._emit(
+                        "alert",
+                        {
+                            "level": "INFO",
+                            "message": f"已自动按币安合约账户余额初始化实盘资金：{ex_wallet:.2f} USDT",
+                        },
+                    )
+                    return {
+                        "synced": 0,
+                        "bootstrapped": True,
+                        "principal_usdt": round(float(ex_wallet), 2),
+                        "exchange_wallet_balance_usdt": round(float(ex_wallet), 2),
+                        "exchange_available_balance_usdt": round(float(ex_avail), 2),
+                        "items": [],
+                    }
+
+                # Existing ledger without watermark: anchor safely without replaying old history
+                acc.sync_floor_ms = floor_ms
+                acc.last_transfer_sync_ms = floor_ms
+                await self.repo.upsert_capital_account(acc, mirror_to_config=False)
+                return {
+                    "synced": 0,
+                    "anchored": True,
+                    "exchange_wallet_balance_usdt": round(float(ex_wallet), 2),
+                    "items": [],
+                }
+
+            # Branch 2: Incremental multi-type transfer sync
+            floor_ms = int(acc.sync_floor_ms or 0)
+            since_ms = max(floor_ms, int(acc.last_transfer_sync_ms) - 60_000)
+            incomes = await self.live_broker.fetch_transfer_incomes(since_ms=since_ms)
+            max_seen_ms = max([int(acc.last_transfer_sync_ms)] + [int(r["time_ms"]) for r in incomes])
+
+            new_rows: list[dict[str, Any]] = []
+            for row in incomes:
+                tran_id = str(row["tran_id"])
+                time_ms = int(row["time_ms"])
+                if floor_ms > 0 and time_ms <= floor_ms:
+                    continue
+                if await self.repo.has_transfer_by_exchange_id(ExecutionMode.LIVE, tran_id):
+                    continue
+                new_rows.append(row)
+
+            synced_items: list[dict[str, Any]] = []
+            if new_rows:
+                net_new = sum((D(r["amount"]) for r in new_rows), Decimal("0"))
+                wallet_before_batch = ex_wallet - net_new
+                true_realized_before = (
+                    wallet_before_batch - acc.principal_usdt + acc.withdrawn_profit_usdt
+                )
+                _, unrealized_db, _, _ = await self.repo.get_aggregate_pnl(ExecutionMode.LIVE)
+                eff_unrealized = ex_unrealized if ex_unrealized is not None else unrealized_db
+
+                for row in new_rows:
+                    tran_id = str(row["tran_id"])
+                    time_ms = int(row["time_ms"])
+                    amt_signed = D(row["amount"])
+                    t_type = (
+                        TransferType.DEPOSIT if amt_signed > Decimal("0") else TransferType.WITHDRAW
+                    )
+                    created_iso = (
+                        datetime.fromtimestamp(time_ms / 1000.0, tz=timezone.utc).isoformat()
+                        if time_ms > 0
+                        else utc_now_iso()
+                    )
+                    inc_type = str(row.get("income_type") or "TRANSFER")
+                    inc_info = str(row.get("info") or inc_type)
+                    tr = await self._apply_transfer_unlocked(
+                        mode=ExecutionMode.LIVE,
+                        transfer_type=t_type,
+                        amount_usdt=abs(amt_signed),
+                        source=TransferSource.BINANCE_SYNC,
+                        exchange_tran_id=tran_id,
+                        note=f"Binance auto-sync ({inc_type}: {inc_info})",
+                        created_at=created_iso,
+                        realized_pnl_override=true_realized_before,
+                        unrealized_pnl_override=eff_unrealized,
+                        record_snapshot=False,
+                    )
+                    synced_items.append(
+                        {
+                            "id": tr.id,
+                            "type": tr.transfer_type.value,
+                            "amount_usdt": round(float(tr.amount_usdt), 2),
+                            "tran_id": tran_id,
+                            "income_type": inc_type,
+                        }
+                    )
+
+                self.live_broker._balance_cache = None
+                try:
+                    await self.record_equity_snapshot()
+                except Exception as exc:
+                    logger.warning("Post-sync equity snapshot failed: %s", exc)
+
+            safe_advance_ms = max(int(acc.last_transfer_sync_ms), max_seen_ms, now_ms - 120_000, floor_ms)
+            if safe_advance_ms > int(acc.last_transfer_sync_ms):
+                # Reload updated account so we never clobber principal/HWM/NAV shares
+                fresh_acc = await self.repo.get_capital_account(ExecutionMode.LIVE)
+                fresh_acc.last_transfer_sync_ms = safe_advance_ms
+                await self.repo.upsert_capital_account(fresh_acc, mirror_to_config=False)
+
+            if synced_items:
+                dep_sum = sum(x["amount_usdt"] for x in synced_items if x["type"] == "DEPOSIT")
+                wd_sum = sum(x["amount_usdt"] for x in synced_items if x["type"] == "WITHDRAW")
+                parts: list[str] = []
+                if dep_sum > 0:
+                    parts.append(f"入金 +{dep_sum:.2f} USDT")
+                if wd_sum > 0:
+                    parts.append(f"出金 -{wd_sum:.2f} USDT")
+                await self._emit(
+                    "alert",
+                    {
+                        "level": "INFO",
+                        "message": f"已自动同步 {len(synced_items)} 笔币安划转：{', '.join(parts)}",
+                    },
+                )
+            return {
+                "synced": len(synced_items),
+                "exchange_wallet_balance_usdt": round(float(ex_wallet), 2),
+                "items": synced_items,
+            }
+        except Exception as exc:
+            logger.warning("Binance transfer sync failed: %s", exc)
+            if raise_on_error:
+                raise
+            return {"synced": 0, "error": str(exc), "items": []}
 
     async def sync_live_transfers(self, *, raise_on_error: bool = False) -> dict[str, Any]:
         cfg = await self.repo.get_config()
@@ -847,116 +929,8 @@ class TradingOrchestrator:
             if raise_on_error:
                 raise RuntimeError("实盘模式未配置币安 API Key / Secret 或处于离线模式")
             return {"synced": 0, "items": []}
-
         async with self.scheduler.execution_lock():
-            try:
-                acc = await self.repo.get_capital_account(ExecutionMode.LIVE)
-                if acc.last_transfer_sync_ms is None:
-                    acc.last_transfer_sync_ms = int(time.time() * 1000)
-                    await self.repo.upsert_capital_account(acc, mirror_to_config=False)
-                    return {"synced": 0, "anchored": True, "items": []}
-
-                since_ms = max(0, int(acc.last_transfer_sync_ms) - 60_000)
-                incomes = await self.live_broker.fetch_transfer_incomes(since_ms=since_ms)
-                synced_items: list[dict[str, Any]] = []
-                max_seen_ms = int(acc.last_transfer_sync_ms)
-
-                for row in incomes:
-                    tran_id = str(row["tran_id"])
-                    time_ms = int(row["time_ms"])
-                    if time_ms > max_seen_ms:
-                        max_seen_ms = time_ms
-                    if await self.repo.has_transfer_by_exchange_id(ExecutionMode.LIVE, tran_id):
-                        continue
-                    amt_signed = D(row["amount"])
-                    t_type = TransferType.DEPOSIT if amt_signed > Decimal("0") else TransferType.WITHDRAW
-                    created_iso = (
-                        datetime.fromtimestamp(time_ms / 1000.0, tz=timezone.utc).isoformat()
-                        if time_ms > 0
-                        else utc_now_iso()
-                    )
-                    tr = await self._apply_transfer_unlocked(
-                        mode=ExecutionMode.LIVE,
-                        transfer_type=t_type,
-                        amount_usdt=abs(amt_signed),
-                        source=TransferSource.BINANCE_SYNC,
-                        exchange_tran_id=tran_id,
-                        note=f"Binance auto-sync ({row.get('info', 'TRANSFER')})",
-                        created_at=created_iso,
-                    )
-                    synced_items.append(
-                        {
-                            "id": tr.id,
-                            "type": tr.transfer_type.value,
-                            "amount_usdt": round(float(tr.amount_usdt), 2),
-                            "tran_id": tran_id,
-                        }
-                    )
-
-                if max_seen_ms > int(acc.last_transfer_sync_ms):
-                    # Reload updated account so we never clobber principal/HWM/NAV shares
-                    fresh_acc = await self.repo.get_capital_account(ExecutionMode.LIVE)
-                    fresh_acc.last_transfer_sync_ms = max_seen_ms
-                    await self.repo.upsert_capital_account(fresh_acc, mirror_to_config=False)
-
-                if synced_items:
-                    dep_sum = sum(x["amount_usdt"] for x in synced_items if x["type"] == "DEPOSIT")
-                    wd_sum = sum(x["amount_usdt"] for x in synced_items if x["type"] == "WITHDRAW")
-                    parts: list[str] = []
-                    if dep_sum > 0:
-                        parts.append(f"入金 +{dep_sum:.2f} USDT")
-                    if wd_sum > 0:
-                        parts.append(f"出金 -{wd_sum:.2f} USDT")
-                    await self._emit(
-                        "alert",
-                        {
-                            "level": "INFO",
-                            "message": f"已自动同步 {len(synced_items)} 笔币安划转：{', '.join(parts)}",
-                        },
-                    )
-                return {"synced": len(synced_items), "items": synced_items}
-            except Exception as exc:
-                logger.warning("Binance transfer sync failed: %s", exc)
-                if raise_on_error:
-                    raise
-                return {"synced": 0, "error": str(exc), "items": []}
-
-    async def init_live_principal_from_binance(self) -> dict[str, Any]:
-        cfg = await self.repo.get_config()
-        if cfg.execution_mode != ExecutionMode.LIVE:
-            raise ValueError("仅在实盘（LIVE）模式下支持按币安余额初始化起点")
-        if await self.repo.has_ledger_activity(ExecutionMode.LIVE):
-            raise ValueError("实盘已有交易或划转记录，请使用「同步币安」或「入金 / 出金」功能")
-        async with self.scheduler.execution_lock():
-            avail, ex_wallet = await self.live_broker.fetch_exchange_usdt_balances(force_refresh=True)
-            if ex_wallet <= Decimal("0"):
-                raise ValueError("币安 U 本位合约钱包 USDT 余额为 0，请先划转资金")
-            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            now_ms = int(time.time() * 1000)
-            acc = CapitalAccount(
-                mode=ExecutionMode.LIVE,
-                principal_usdt=ex_wallet,
-                withdrawn_profit_usdt=Decimal("0"),
-                nav_shares=ex_wallet,
-                hwm_equity_usdt=ex_wallet,
-                day_start_equity_usdt=ex_wallet,
-                day_start_date_utc=today,
-                last_transfer_sync_ms=now_ms,
-            )
-            await self.repo.upsert_capital_account(acc, mirror_to_config=True)
-            await self.record_equity_snapshot()
-            await self._emit(
-                "alert",
-                {
-                    "level": "INFO",
-                    "message": f"已按币安合约钱包余额初始化实盘起点：{ex_wallet:.2f} USDT",
-                },
-            )
-            return {
-                "ok": True,
-                "principal_usdt": round(float(ex_wallet), 2),
-                "available_balance_usdt": round(float(avail), 2),
-            }
+            return await self._sync_live_transfers_unlocked(raise_on_error=raise_on_error)
 
     async def manual_wake(self, reason: str = "Manual inspection triggered by user") -> bool:
         return self.scheduler.enqueue(TriggerType.MANUAL_WAKE, reason)
@@ -968,6 +942,8 @@ class TradingOrchestrator:
         if cfg.engine_state in (EngineState.STOPPED, EngineState.HALTED_CIRCUIT_BREAKER):
             if event.trigger_type != TriggerType.MANUAL_WAKE:
                 return
+        if cfg.execution_mode == ExecutionMode.LIVE and self._has_live_exchange_access(cfg):
+            await self._sync_live_transfers_unlocked(raise_on_error=False)
         # Fetch fresh depth imbalance on active whitelist symbols before decision
         if not self.offline:
             for sym in cfg.whitelist_symbols:
@@ -978,6 +954,9 @@ class TradingOrchestrator:
                     event = dataclasses.replace(event, summary=f"{event.summary} | {flash_note}")
         await self.trader_agent.run_decision_cycle(event)
         await self.record_equity_snapshot()
+        cfg_after = await self.repo.get_config()
+        if cfg_after.engine_state in (EngineState.RUNNING, EngineState.PAUSED_NO_NEW_ENTRIES):
+            await self._check_and_enforce_drawdown_unlocked()
 
     async def _on_fill_or_close(self, symbol: str, summary: str) -> None:
         self.scheduler.enqueue(TriggerType.ORDER_FILL_OR_CLOSE, summary, symbol=symbol)
@@ -1295,7 +1274,9 @@ class TradingOrchestrator:
                 symbol=symbol,
             )
 
-    async def check_and_enforce_drawdown(self) -> None:
+    async def _evaluate_and_enforce_drawdown(
+        self, *, can_sync_live: bool, holding_lock: bool
+    ) -> None:
         cfg = await self.repo.get_config()
         acc = await self.repo.get_capital_account(cfg.execution_mode)
         broker = self.current_broker_sync()
@@ -1319,6 +1300,42 @@ class TradingOrchestrator:
         ev = self.risk_engine.evaluate_drawdown(
             day_start, acc.hwm_equity_usdt, eq.active_equity_usdt, cfg.risk_params
         )
+
+        # Pre-breach LIVE transfer sync: avoid false circuit breaker after Binance withdrawal
+        if (
+            ev.status != DrawdownStatus.NORMAL
+            and cfg.execution_mode == ExecutionMode.LIVE
+            and self._has_live_exchange_access(cfg)
+            and can_sync_live
+        ):
+            if holding_lock:
+                await self._sync_live_transfers_unlocked(raise_on_error=False)
+            elif self.scheduler.execution_lock().locked():
+                return
+            else:
+                await self.sync_live_transfers(raise_on_error=False)
+
+            cfg = await self.repo.get_config()
+            acc = await self.repo.get_capital_account(cfg.execution_mode)
+            bal = await broker.get_account_balance()
+            eq = self.risk_engine.compute_equity_state(
+                acc.principal_usdt,
+                bal.realized_pnl,
+                bal.unrealized_pnl,
+                cfg.capital_mode,
+                withdrawn_profit_usdt=acc.withdrawn_profit_usdt,
+            )
+            acc_dirty = False
+            day_start = acc.day_start_equity_usdt
+            if acc.day_start_date_utc != today_utc:
+                day_start = eq.active_equity_usdt
+                acc.day_start_date_utc = today_utc
+                acc.day_start_equity_usdt = day_start
+                acc_dirty = True
+            ev = self.risk_engine.evaluate_drawdown(
+                day_start, acc.hwm_equity_usdt, eq.active_equity_usdt, cfg.risk_params
+            )
+
         if ev.new_hwm_usdt > acc.hwm_equity_usdt:
             acc.hwm_equity_usdt = ev.new_hwm_usdt
             acc_dirty = True
@@ -1342,6 +1359,12 @@ class TradingOrchestrator:
                 engine_state=EngineState.COOLDOWN_DAILY_LOSS, cooldown_until=until
             )
             await self._emit("alert", {"level": "WARNING", "message": ev.reason})
+
+    async def _check_and_enforce_drawdown_unlocked(self) -> None:
+        await self._evaluate_and_enforce_drawdown(can_sync_live=True, holding_lock=True)
+
+    async def check_and_enforce_drawdown(self) -> None:
+        await self._evaluate_and_enforce_drawdown(can_sync_live=True, holding_lock=False)
 
     async def record_equity_snapshot(self) -> EquitySnapshot:
         cfg = await self.repo.get_config()

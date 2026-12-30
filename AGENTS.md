@@ -38,7 +38,7 @@ cd frontend && bun run build
 backend/app/
   config.py                      # 路径配置、SecretBox（Fernet 静态加解密与脱敏）、Argon2 密码哈希
   main.py                        # FastAPI 入口、flock 单实例锁、自动端口递增与静态托管 frontend/dist
-  orchestrator.py                # TradingOrchestrator：状态机、Tick/异动驱动、出入金、划转同步、分层重置、60s 维护循环
+  orchestrator.py                # TradingOrchestrator：状态机、Tick/异动驱动、币安自动初始化与划转同步、分层重置、60s 维护循环
   domain/
     enums.py                     # EngineState / ExecutionMode / StrategyStyle / TransferType / ResetScope 等枚举
     models.py                    # D() 安全 Decimal、quantize_step/tick、STRATEGY_STYLE_PRESETS、核心模型
@@ -64,12 +64,12 @@ backend/app/
   execution/
     broker.py                    # IBroker 抽象协议与 BracketRollbackError
     paper_broker.py              # 真实盘口本地撮合（滑点 / 手续费 / 限价单 / 8h 资金费率幂等结算）
-    binance_live_broker.py       # 币安实盘（CCXT binanceusdm、原子 Bracket、先挂后撤、TRANSFER 流水读取）
+    binance_live_broker.py       # 币安实盘（CCXT binanceusdm、原子 Bracket、先挂后撤、实时余额快照与多类型资金流水同步）
     ccxt_utils.py                # 单模块按需导入 ccxt.async_support.binanceusdm 工厂、DEMO/代理规范化
     reconciler.py                # 启动及 60s 三阶段双向状态对账（限价成交/外部平仓/缺止损补挂/孤儿接管）
   api/
     auth.py                      # 首次部署密码 setup、HttpOnly JWT Cookie 与 IP 登录限速
-    routes.py                    # 全部 REST/WS 接口、配置热更新、出入金、重置与 test-llm/test-binance 测试
+    routes.py                    # 全部 REST/WS 接口、配置热更新、币安划转同步、重置与 test-llm/test-binance 测试
     ws_hub.py                    # 前端实时推送广播中心
 
 frontend/
@@ -86,7 +86,7 @@ backend/tests/
   test_phase3_5_agent_and_live.py     # 调度锁、TraderAgent 闭环、实盘回滚与先挂后撤、对账容灾、纯英文 Prompt、新闻降频
   test_phase4_api_e2e.py              # FastAPI + JWT + WS + Kill Switch + 端口递增 + 代理 + 策略预设
   test_agy_cli_provider.py            # agy_cli 免 Key 无头模式、300s 超时诊断、非 root PermissionError 安全探测
-  test_capital_transfers.py           # 出入金账本、NAV/TWR 零稀释、Rule 6 缩放、币安 TRANSFER 幂等同步与模式隔离
+  test_capital_transfers.py           # 币安专属账户自动初始化、多类型资金流水幂等同步、NAV/TWR 零稀释、防误熔断与手动接口移除
   test_crash_recovery.py              # 重启恢复、单实例 flock、stop 排空在途 AI/网络任务
   test_database_reset.py              # 分层数据库重置（LIVE_LEDGER / ALL_LEDGERS / FACTORY_RESET）、优雅排空与持仓拦截
   test_release_deploy.py              # Release 工作流、systemd 模板与 upgrade.sh 无损升级校验

@@ -19,9 +19,10 @@ from app.domain.enums import (
     ResetScope,
     Side,
     ThesisStatus,
+    TransferSource,
     TransferType,
 )
-from app.domain.models import Position, TPStage, TradeReflection, TradeThesis, utc_now_iso
+from app.domain.models import CapitalTransfer, Position, TPStage, TradeReflection, TradeThesis, utc_now_iso
 from app.main import create_app
 from app.orchestrator import TradingOrchestrator
 
@@ -173,13 +174,32 @@ def test_live_ledger_reset_preserves_config_and_paper_data(
             },
         )
         orch = app.state.orchestrator
-        client.post("/api/capital/transfer", json={"type": "DEPOSIT", "amount_usdt": 100, "note": "paper keep"})
 
         async def _seed_both() -> None:
             await _seed_mode_activity(orch.repo, ExecutionMode.PAPER, symbol="ETHUSDT")
             await _seed_mode_activity(orch.repo, ExecutionMode.LIVE, symbol="BTCUSDT")
+            await orch.repo.insert_capital_transfer(
+                CapitalTransfer(
+                    id=str(uuid.uuid4()),
+                    mode=ExecutionMode.PAPER,
+                    transfer_type=TransferType.DEPOSIT,
+                    source=TransferSource.MANUAL,
+                    exchange_tran_id=None,
+                    amount_usdt=Decimal("100"),
+                    from_profit_usdt=Decimal("0"),
+                    from_principal_usdt=Decimal("0"),
+                    principal_before=Decimal("1000"),
+                    principal_after=Decimal("1100"),
+                    equity_before=Decimal("1000"),
+                    equity_after=Decimal("1100"),
+                    nav_before=Decimal("1"),
+                    nav_after=Decimal("1"),
+                    note="paper keep",
+                )
+            )
             live_acc = await orch.repo.get_capital_account(ExecutionMode.LIVE)
             live_acc.last_transfer_sync_ms = 1700000000000
+            live_acc.sync_floor_ms = 1700000000000
             await orch.repo.upsert_capital_account(live_acc, mirror_to_config=False)
 
         asyncio.run(_seed_both())
@@ -201,6 +221,7 @@ def test_live_ledger_reset_preserves_config_and_paper_data(
             assert live_acc.hwm_equity_usdt == Decimal("50")
             assert live_acc.nav_shares == Decimal("50")
             assert live_acc.last_transfer_sync_ms is None
+            assert live_acc.sync_floor_ms is None
 
             # PAPER data is 100% preserved
             _, paper_total = await orch.repo.list_closed_positions(ExecutionMode.PAPER)
@@ -232,7 +253,25 @@ def test_all_ledgers_reset_clears_both_modes_and_preserves_config(
         async def _seed_both() -> None:
             await _seed_mode_activity(orch.repo, ExecutionMode.PAPER, symbol="ETHUSDT")
             await _seed_mode_activity(orch.repo, ExecutionMode.LIVE, symbol="SOLUSDT")
-            await orch.record_capital_transfer(TransferType.DEPOSIT, Decimal("123"), note="clear me")
+            await orch.repo.insert_capital_transfer(
+                CapitalTransfer(
+                    id=str(uuid.uuid4()),
+                    mode=ExecutionMode.PAPER,
+                    transfer_type=TransferType.DEPOSIT,
+                    source=TransferSource.MANUAL,
+                    exchange_tran_id=None,
+                    amount_usdt=Decimal("123"),
+                    from_profit_usdt=Decimal("0"),
+                    from_principal_usdt=Decimal("0"),
+                    principal_before=Decimal("1000"),
+                    principal_after=Decimal("1123"),
+                    equity_before=Decimal("1000"),
+                    equity_after=Decimal("1123"),
+                    nav_before=Decimal("1"),
+                    nav_after=Decimal("1"),
+                    note="clear me",
+                )
+            )
 
         asyncio.run(_seed_both())
 

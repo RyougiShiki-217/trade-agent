@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS capital_accounts (
     day_start_equity_usdt REAL NOT NULL DEFAULT 1000.0,
     day_start_date_utc TEXT NOT NULL,
     last_transfer_sync_ms INTEGER,
+    sync_floor_ms INTEGER,
     updated_at TEXT NOT NULL
 );
 
@@ -292,6 +293,13 @@ class Database:
                 "ALTER TABLE equity_snapshots ADD COLUMN nav REAL NOT NULL DEFAULT 1.0;"
             )
 
+        cur_cap = await self.conn.execute("PRAGMA table_info(capital_accounts);")
+        cap_cols = {str(r[1]) for r in await cur_cap.fetchall()}
+        if "sync_floor_ms" not in cap_cols:
+            await self.conn.execute(
+                "ALTER TABLE capital_accounts ADD COLUMN sync_floor_ms INTEGER;"
+            )
+
     async def _seed_capital_accounts(self) -> None:
         cur = await self.conn.execute(
             "SELECT initial_principal_usdt, hwm_equity_usdt, day_start_equity_usdt, "
@@ -311,8 +319,8 @@ class Database:
                 INSERT OR IGNORE INTO capital_accounts (
                     mode, principal_usdt, withdrawn_profit_usdt, nav_shares,
                     hwm_equity_usdt, day_start_equity_usdt, day_start_date_utc,
-                    last_transfer_sync_ms, updated_at
-                ) VALUES (?, ?, 0.0, ?, ?, ?, ?, NULL, ?)
+                    last_transfer_sync_ms, sync_floor_ms, updated_at
+                ) VALUES (?, ?, 0.0, ?, ?, ?, ?, NULL, NULL, ?)
                 """,
                 (mode, p0, p0, hwm, day_start, day_date, updated_at),
             )
