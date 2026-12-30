@@ -6,6 +6,7 @@ import asyncio
 import email.utils
 import hashlib
 import logging
+import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -78,6 +79,24 @@ OFFICIAL_POLICY_KEYWORDS = (
     "enforcement",
     "etf",
 )
+
+URGENT_PATTERN = re.compile(
+    r"\b(?:"
+    r"hack(?:ed|s)?|exploit(?:ed|s)?|depeg(?:ged|s)?|bankrupt(?:cy)?|outage|halted|"
+    r"crash(?:ed|es)?|liquidation(?:s)?|fomc|cpi|ppi|nfp|powell|fed|"
+    r"federal\s+reserve|sec|tariff(?:s)?|war|sanction(?:ed|s)?|"
+    r"rate\s+cut(?:s)?|rate\s+hike(?:s)?|interest\s+rate(?:s)?|recession|"
+    r"executive\s+order|emergency"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_urgent_headline(headline: str) -> bool:
+    """Return True if a headline warrants immediate (<5m) Helper LLM evaluation."""
+    if headline.startswith(("[Fed]", "[SEC]")):
+        return True
+    return bool(URGENT_PATTERN.search(headline))
 
 DEFAULT_RSS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
@@ -188,6 +207,7 @@ class NewsMacroWorker:
         offline: bool = False,
         rss_feeds: list[str] | None = None,
         max_item_age_hours: float = 6.0,
+        is_active_fn: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self.summarize_fn = summarize_fn
         self.on_black_swan = on_black_swan
@@ -196,8 +216,10 @@ class NewsMacroWorker:
         self.offline = offline
         self.rss_feeds = rss_feeds or DEFAULT_RSS_FEEDS
         self.max_item_age_hours = max_item_age_hours
+        self.is_active_fn = is_active_fn
         self.state = MacroHazardState()
         self._seen_hashes: set[str] = set()
+        self._pending_headlines: list[str] = []
         self._last_recon_mono: float = 0.0
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -225,22 +247,36 @@ class NewsMacroWorker:
     async def refresh_once(self) -> MacroHazardState:
         if self.offline:
             return self.state
+        if self.is_active_fn is not None and not await self.is_active_fn():
+            return self.state
 
         fng_val, fng_label = await self._fetch_fear_greed()
         if fng_val is not None:
             self.state.fear_greed_index = fng_val
             self.state.fear_greed_label = fng_label
 
-        headlines = await self._fetch_filtered_headlines()
+        fresh_headlines = await self._fetch_filtered_headlines()
+        if fresh_headlines:
+            existing = set(self._pending_headlines)
+            for h in fresh_headlines:
+                if h not in existing:
+                    self._pending_headlines.append(h)
+                    existing.add(h)
+            if len(self._pending_headlines) > 15:
+                self._pending_headlines = self._pending_headlines[-15:]
+
+        has_urgent = any(is_urgent_headline(h) for h in self._pending_headlines)
         due_active_recon = (self._last_recon_mono == 0.0) or (
             time.monotonic() - self._last_recon_mono >= self.active_recon_interval_sec
         )
         if self._stop_event.is_set():
             return self.state
-        if self.summarize_fn is not None and (bool(headlines) or due_active_recon):
+        if self.summarize_fn is not None and (has_urgent or due_active_recon):
+            batch = list(self._pending_headlines)
             try:
-                new_state = await self.summarize_fn(headlines)
+                new_state = await self.summarize_fn(batch)
                 if new_state is not None:
+                    self._pending_headlines.clear()
                     self._last_recon_mono = time.monotonic()
                     new_state.fear_greed_index = self.state.fear_greed_index
                     new_state.fear_greed_label = self.state.fear_greed_label

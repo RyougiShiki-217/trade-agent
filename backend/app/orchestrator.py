@@ -106,6 +106,7 @@ class TradingOrchestrator:
             summarize_fn=self._summarize_news,
             on_black_swan=self._on_black_swan,
             offline=self.offline,
+            is_active_fn=self._is_engine_active_for_helper,
         )
 
         self.trader_agent = TraderAgent(
@@ -991,8 +992,14 @@ class TradingOrchestrator:
                 dedup_key=hazard.updated_at[:13],
             )
 
+    async def _is_engine_active_for_helper(self) -> bool:
+        cfg = await self.repo.get_config()
+        return cfg.engine_state not in (EngineState.STOPPED, EngineState.HALTED_CIRCUIT_BREAKER)
+
     async def _summarize_news(self, headlines: list[str]) -> MacroHazardState | None:
         cfg = await self.repo.get_config()
+        if cfg.engine_state in (EngineState.STOPPED, EngineState.HALTED_CIRCUIT_BREAKER):
+            return None
         slot = cfg.llm_config.helper
         if not slot.is_configured:
             return None

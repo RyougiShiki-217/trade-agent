@@ -777,3 +777,79 @@ async def test_rapid_price_shock_and_5m_shock_trigger_anomaly_with_cooldown(
         )
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_news_worker_throttles_routine_headlines_and_skips_when_stopped() -> None:
+    import time as _time
+    from app.domain.models import MacroHazardState
+    from app.perception.news_macro_worker import NewsMacroWorker, is_urgent_headline
+
+    # Word-boundary checks: traps must NOT trigger urgent wakeup
+    assert not is_urgent_headline("[CoinDesk] Bitcoin staking reward program expands in second sector")
+    assert not is_urgent_headline("[TheBlock] Looking forward to Ethereum L2 adoption")
+    assert is_urgent_headline("[CoinDesk] Major bridge exploit drains $50M")
+    assert is_urgent_headline("[TheBlock] Binance withdraws halted after outage")
+    assert is_urgent_headline("[Fed] Statement released")
+    assert is_urgent_headline("[SEC] Notice issued")
+    assert is_urgent_headline("[BreakingWire] Powell signals rate cut ahead of CPI")
+
+    active_flag = {"on": True}
+    headline_queue: list[list[str]] = []
+    seen_batches: list[list[str]] = []
+
+    async def fake_is_active() -> bool:
+        return active_flag["on"]
+
+    async def fake_fng() -> tuple[int | None, str | None]:
+        return 55, "Greed"
+
+    async def fake_fetch() -> list[str]:
+        return headline_queue.pop(0) if headline_queue else []
+
+    async def fake_summarize(batch: list[str]) -> MacroHazardState:
+        seen_batches.append(batch)
+        return MacroHazardState()
+
+    worker = NewsMacroWorker(
+        summarize_fn=fake_summarize,
+        poll_interval_sec=300.0,
+        active_recon_interval_sec=1800.0,
+        is_active_fn=fake_is_active,
+    )
+    worker._fetch_fear_greed = fake_fng  # type: ignore[method-assign]
+    worker._fetch_filtered_headlines = fake_fetch  # type: ignore[method-assign]
+    worker._last_recon_mono = _time.monotonic()  # Pretend initial recon just ran
+
+    # 1. Routine BTC/ETH headlines & word-boundary traps stay buffered (0 LLM calls)
+    headline_queue.append(
+        [
+            "[CoinDesk] Bitcoin staking reward program expands in second sector",
+            "[TheBlock] Solana DEX volume grows steadily this week",
+        ]
+    )
+    await worker.refresh_once()
+    assert len(seen_batches) == 0
+    assert len(worker._pending_headlines) == 2
+
+    # 2. Urgent headline wakes Helper immediately and flushes buffered routine items together
+    headline_queue.append(["[Decrypt] Major DeFi protocol exploit reported"])
+    await worker.refresh_once()
+    assert len(seen_batches) == 1
+    assert len(seen_batches[0]) == 3
+    assert worker._pending_headlines == []
+
+    # 3. Overdue 30m window wakes Helper with buffered routine headlines
+    headline_queue.append(["[CoinDesk] Ethereum ETF marketing update"])
+    await worker.refresh_once()
+    assert len(seen_batches) == 1  # Still buffered before 30m
+    worker._last_recon_mono = _time.monotonic() - 1805.0
+    await worker.refresh_once()
+    assert len(seen_batches) == 2
+    assert seen_batches[1] == ["[CoinDesk] Ethereum ETF marketing update"]
+
+    # 4. STOPPED / HALTED engine completely skips Helper even for urgent headlines
+    active_flag["on"] = False
+    headline_queue.append(["[Fed] Emergency FOMC rate cut"])
+    await worker.refresh_once()
+    assert len(seen_batches) == 2
