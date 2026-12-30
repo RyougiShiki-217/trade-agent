@@ -94,7 +94,15 @@ def test_full_api_e2e_lifecycle_and_spa(tmp_path: Path) -> None:
         assert r_start.status_code == 200
         assert r_start.json()["state"] == "RUNNING"
 
-        async def mock_invoke(slot, sys_p, usr_p, schema, temperature=0.2):
+        async def mock_invoke(
+            slot,
+            sys_p,
+            usr_p,
+            schema,
+            temperature=0.2,
+            enable_web_search=False,
+            timeout_sec=None,
+        ):
             decision = TraderDecisionOutput.model_validate(
                 {
                     "market_assessment": "BTC breakout",

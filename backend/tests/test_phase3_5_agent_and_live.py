@@ -100,7 +100,16 @@ async def test_trader_agent_closed_loop_with_mock_llm(tmp_path: Path) -> None:
                 super().__init__(box)
                 self.calls = 0
 
-            async def invoke_structured(self, slot, system_prompt, user_prompt, schema, temperature=0.2):
+            async def invoke_structured(
+                self,
+                slot,
+                system_prompt,
+                user_prompt,
+                schema,
+                temperature=0.2,
+                enable_web_search=False,
+                timeout_sec=None,
+            ):
                 self.calls += 1
                 if self.calls == 1:
                     decision = TraderDecisionOutput.model_validate(
@@ -547,7 +556,13 @@ async def test_anomaly_flash_web_recon_enriches_chief_and_fails_open(tmp_path: P
         helper_should_timeout = {"flag": False}
 
         async def spy_invoke(
-            slot, system_prompt, user_prompt, schema, temperature=0.2, enable_web_search=False
+            slot,
+            system_prompt,
+            user_prompt,
+            schema,
+            temperature=0.2,
+            enable_web_search=False,
+            timeout_sec=None,
         ):
             calls.append(
                 {

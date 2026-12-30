@@ -360,3 +360,122 @@ print(json.dumps({{
     assert cap_on["headless_env"] == "true"
     assert cap_on["has_sandbox"] is True
     assert cap_on["cwd_entries"] == ["schema.json"]
+
+
+@pytest.mark.asyncio
+async def test_chief_trader_300s_timeout_and_nonempty_error_formatting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import httpx
+    from app.cognitive.trader_agent import CHIEF_TRADER_TIMEOUT_SEC, TraderAgent
+    from app.cognitive.reflection_worker import ReflectionWorker
+    from app.domain.enums import TriggerType
+    from app.domain.models import MacroHazardState
+    from app.execution.paper_broker import PaperBroker
+    from app.perception.binance_ws import MarketDataCache
+    from app.perception.context_builder import ContextBuilder
+    from app.risk.risk_engine import RiskEngine
+    from app.scheduler.wakeup_scheduler import WakeupEvent
+
+    assert CHIEF_TRADER_TIMEOUT_SEC == 300.0
+
+    # 1. Verify empty-message TimeoutError / ReadTimeout format cleanly instead of ""
+    box = SecretBox(data_dir=tmp_path)
+    router = LLMRouter(box)
+    slot_api = LLMProviderSlot(
+        provider="openai",
+        model="gpt-4o",
+        base_url="https://api.openai.com/v1",
+        api_key_enc=box.encrypt("sk-test"),
+    )
+
+    async def _raise_empty_timeout(*args, **kwargs):
+        raise httpx.ReadTimeout("")
+
+    monkeypatch.setattr(router, "_call_provider", _raise_empty_timeout)
+    res_http = await router.invoke_structured(
+        slot_api, "sys", "usr", TraderDecisionOutput, timeout_sec=300.0
+    )
+    assert res_http.status == "API_ERROR"
+    assert res_http.error is not None and "ReadTimeout" in res_http.error
+    assert "timeout=300s" in res_http.error
+
+    async def _raise_empty_asyncio_timeout(*args, **kwargs):
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(router, "_call_provider", _raise_empty_asyncio_timeout)
+    res_async = await router.invoke_structured(
+        slot_api, "sys", "usr", TraderDecisionOutput, timeout_sec=300.0
+    )
+    assert res_async.status == "API_ERROR"
+    assert res_async.error is not None and "TimeoutError" in res_async.error
+
+    # 2. Verify _call_agy_cli passes timeout_sec=300.0 to _run_agy_subprocess
+    captured_timeouts: list[float] = []
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy_to",
+        'print(\'{"status":"SUCCESS","structured_output":{"market_assessment":"ok","inner_monologue":"ok","actions":[{"action":"WAIT_NO_ACTION","reason":"ok"}]}}\')',
+    )
+    slot_agy = LLMProviderSlot(provider="agy_cli", model="default", base_url=str(mock_agy))
+    real_run = router._run_agy_subprocess
+
+    async def _spy_run(cmd, stdin_bytes, cwd, env, timeout):
+        captured_timeouts.append(timeout)
+        return await real_run(cmd, stdin_bytes, cwd, env, timeout)
+
+    router_agy = LLMRouter(box)
+    monkeypatch.setattr(router_agy, "_run_agy_subprocess", _spy_run)
+    await router_agy.invoke_structured(
+        slot_agy, "sys", "usr", TraderDecisionOutput, timeout_sec=300.0
+    )
+    assert captured_timeouts == [300.0]
+
+    # 3. Verify TraderAgent passes timeout_sec=300.0
+    seen_agent_timeouts: list[float | None] = []
+    db = Database(tmp_path / "ta_timeout.db")
+    await db.connect()
+    try:
+        repo = Repository(db)
+        cache = MarketDataCache(["BTCUSDT"])
+        broker = PaperBroker(repo, cache)
+
+        class _SpyRouter(LLMRouter):
+            async def invoke_structured(
+                self,
+                slot,
+                system_prompt,
+                user_prompt,
+                schema,
+                temperature=0.2,
+                enable_web_search=False,
+                timeout_sec=None,
+            ):
+                seen_agent_timeouts.append(timeout_sec)
+                return await router_agy.invoke_structured(
+                    slot_agy,
+                    system_prompt,
+                    user_prompt,
+                    schema,
+                    temperature=temperature,
+                    enable_web_search=enable_web_search,
+                    timeout_sec=timeout_sec,
+                )
+
+        spy_router = _SpyRouter(box)
+        agent = TraderAgent(
+            repo=repo,
+            cache=cache,
+            context_builder=ContextBuilder(cache),
+            llm_router=spy_router,
+            risk_engine=RiskEngine(),
+            reflection_worker=ReflectionWorker(repo, spy_router),
+            get_broker=lambda: broker,
+            get_macro_state=lambda: MacroHazardState(),
+        )
+        await agent.run_decision_cycle(
+            WakeupEvent(priority=0, seq=1, trigger_type=TriggerType.MANUAL_WAKE, summary="timeout check")
+        )
+        assert seen_agent_timeouts == [300.0]
+    finally:
+        await db.close()

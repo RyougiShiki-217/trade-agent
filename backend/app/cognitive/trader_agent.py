@@ -43,6 +43,8 @@ from app.scheduler.wakeup_scheduler import WakeupEvent
 
 logger = logging.getLogger(__name__)
 
+CHIEF_TRADER_TIMEOUT_SEC = 300.0
+
 BroadcastCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 
@@ -214,6 +216,7 @@ class TraderAgent:
             json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
             TraderDecisionOutput,
             temperature=0.2,
+            timeout_sec=CHIEF_TRADER_TIMEOUT_SEC,
         )
 
         raw_actions: list[dict[str, Any]] = []

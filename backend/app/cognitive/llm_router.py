@@ -285,6 +285,7 @@ class LLMRouter:
         schema: type[T],
         temperature: float = 0.2,
         enable_web_search: bool = False,
+        timeout_sec: float | None = None,
     ) -> LLMCallResult[T]:
         self._active_calls += 1
         self._idle_event.clear()
@@ -296,6 +297,7 @@ class LLMRouter:
                 schema,
                 temperature=temperature,
                 enable_web_search=enable_web_search,
+                timeout_sec=timeout_sec,
             )
         finally:
             self._active_calls = max(0, self._active_calls - 1)
@@ -310,7 +312,9 @@ class LLMRouter:
         schema: type[T],
         temperature: float = 0.2,
         enable_web_search: bool = False,
+        timeout_sec: float | None = None,
     ) -> LLMCallResult[T]:
+        eff_timeout = timeout_sec if timeout_sec is not None else self.timeout_sec
         api_key = self.secret_box.decrypt(slot.api_key_enc) if slot.api_key_enc else None
         if not slot.is_keyless and not api_key:
             return LLMCallResult(
@@ -343,6 +347,7 @@ class LLMRouter:
                     temperature,
                     schema=schema,
                     enable_web_search=enable_web_search,
+                    timeout_sec=eff_timeout,
                 )
                 total_pt += pt
                 total_ct += ct
@@ -384,6 +389,12 @@ class LLMRouter:
                 )
             except Exception as exc:
                 latency_ms = int((time.monotonic() - t0) * 1000)
+                err_msg = str(exc).strip()
+                formatted_err = (
+                    f"{type(exc).__name__}: {err_msg}"
+                    if err_msg
+                    else f"{type(exc).__name__} (timeout={int(eff_timeout)}s)"
+                )
                 return LLMCallResult(
                     parsed=None,
                     raw_text=last_raw,
@@ -393,7 +404,7 @@ class LLMRouter:
                     cached_tokens=total_cached,
                     latency_ms=latency_ms,
                     status="API_ERROR",
-                    error=str(exc)[:500],
+                    error=formatted_err[:500],
                 )
 
         latency_ms = int((time.monotonic() - t0) * 1000)
@@ -418,13 +429,20 @@ class LLMRouter:
         temperature: float,
         schema: type[BaseModel],
         enable_web_search: bool = False,
+        timeout_sec: float | None = None,
     ) -> tuple[str, int, int, int]:
+        eff_timeout = timeout_sec if timeout_sec is not None else self.timeout_sec
         prov = slot.provider.lower().strip()
         if prov in ("agy_cli", "agy"):
             return await self._call_agy_cli(
-                slot, system_prompt, user_prompt, schema, enable_web_search=enable_web_search
+                slot,
+                system_prompt,
+                user_prompt,
+                schema,
+                enable_web_search=enable_web_search,
+                timeout_sec=eff_timeout,
             )
-        async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+        async with httpx.AsyncClient(timeout=eff_timeout) as client:
             if prov == "anthropic":
                 return await self._call_anthropic(
                     client, slot, api_key, system_prompt, user_prompt, temperature,
@@ -459,7 +477,11 @@ class LLMRouter:
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=timeout)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise TimeoutError(f"agy CLI timed out after {int(timeout)}s")
+        except asyncio.CancelledError:
             proc.kill()
             await proc.wait()
             raise
@@ -476,6 +498,7 @@ class LLMRouter:
         user_prompt: str,
         schema: type[BaseModel],
         enable_web_search: bool = False,
+        timeout_sec: float | None = None,
     ) -> tuple[str, int, int, int]:
         agy_bin = resolve_agy_binary(slot.base_url)
         if not agy_bin:
@@ -507,7 +530,7 @@ class LLMRouter:
         env["AGY_CLI_NONINTERACTIVE_HEADLESS"] = "true"
         env["HOME"] = resolve_agy_home(agy_bin)
         env["PATH"] = f"{Path(agy_bin).parent}{os.pathsep}{env.get('PATH', '')}"
-        timeout = max(self.timeout_sec, 120.0)
+        timeout = max(timeout_sec if timeout_sec is not None else self.timeout_sec, 120.0)
         model_arg = normalize_agy_model(slot.model)
         use_model = bool(model_arg)
 
