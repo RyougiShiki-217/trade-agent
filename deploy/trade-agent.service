@@ -7,7 +7,14 @@ Wants=network-online.target
 Type=simple
 User=__RUN_USER__
 WorkingDirectory=__INSTALL_DIR__/backend
+Environment="USER=__RUN_USER__"
+Environment="LOGNAME=__RUN_USER__"
 Environment="HOME=__RUN_HOME__"
+Environment="XDG_CONFIG_HOME=__RUN_HOME__/.config"
+Environment="XDG_DATA_HOME=__RUN_HOME__/.local/share"
+Environment="XDG_CACHE_HOME=__RUN_HOME__/.cache"
+Environment="XDG_RUNTIME_DIR=/run/user/__RUN_UID__"
+Environment="DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/__RUN_UID__/bus"
 Environment="PATH=__INSTALL_DIR__/.venv/bin:__RUN_HOME__/.local/bin:/root/.local/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="TRADE_AGENT_DATA_DIR=__INSTALL_DIR__/data"
 EnvironmentFile=-__INSTALL_DIR__/.env

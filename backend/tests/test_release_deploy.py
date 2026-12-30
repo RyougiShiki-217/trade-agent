@@ -32,6 +32,15 @@ def test_shell_scripts_syntax_and_systemd_template() -> None:
     assert "KillSignal=SIGTERM" in unit_text
     assert "Restart=on-failure" in unit_text
     assert "-m app.main" in unit_text
+    assert "XDG_RUNTIME_DIR=/run/user/__RUN_UID__" in unit_text
+    assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/__RUN_UID__/bus" in unit_text
+    assert "XDG_CONFIG_HOME=__RUN_HOME__/.config" in unit_text
+    assert "USER=__RUN_USER__" in unit_text
+
+    install_text = (PROJECT_ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
+    assert "SUDO_USER" in install_text
+    assert "__RUN_UID__" in install_text
+    assert "enable-linger" in install_text
 
     wf_file = PROJECT_ROOT / ".github" / "workflows" / "release.yml"
     wf_text = wf_file.read_text(encoding="utf-8")
