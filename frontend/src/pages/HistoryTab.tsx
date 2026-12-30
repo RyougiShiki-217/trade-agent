@@ -80,7 +80,7 @@ export function HistoryTab({
       <div className="card">
         <div className="card-title">资金划转流水 ({transfers.length})</div>
         {transfers.length === 0 ? (
-          <div className="empty-state">暂无出入金记录</div>
+          <div className="empty-state">暂无币安自动同步划转记录</div>
         ) : (
           <div className="table-wrap">
             <table>
@@ -107,7 +107,7 @@ export function HistoryTab({
                     </td>
                     <td>
                       <span className={`badge ${t.source === "BINANCE_SYNC" ? "badge-blue" : "badge-dim"}`}>
-                        {t.source === "BINANCE_SYNC" ? "币安同步" : "手动录入"}
+                        {t.source === "BINANCE_SYNC" ? "币安自动同步" : "历史手动"}
                       </span>
                     </td>
                     <td className={`mono ${t.type === "DEPOSIT" ? "pos-green" : "pos-amber"}`}>

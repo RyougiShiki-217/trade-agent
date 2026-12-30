@@ -58,6 +58,48 @@ from app.risk.risk_engine import RiskEngine
 
 logger = logging.getLogger(__name__)
 
+TRADING_INCOME_TYPES: frozenset[str] = frozenset(
+    {
+        "REALIZED_PNL",
+        "FUNDING_FEE",
+        "COMMISSION",
+        "COMMISSION_REBATE",
+        "API_REBATE",
+        "REFERRAL_KICKBACK",
+        "INSURANCE_CLEAR",
+        "DELIVERED_SETTELMENT",
+        "DELIVERED_SETTLEMENT",
+        "BFUSD_REWARD",
+        "OPTIONS_PREMIUM_FEE",
+        "OPTIONS_SETTLE_PROFIT",
+    }
+)
+
+CAPITAL_TRANSFER_INCOME_TYPES: frozenset[str] = frozenset(
+    {
+        "TRANSFER",
+        "INTERNAL_TRANSFER",
+        "COIN_SWAP_DEPOSIT",
+        "COIN_SWAP_WITHDRAW",
+        "CROSS_COLLATERAL_TRANSFER",
+        "AUTO_EXCHANGE",
+        "WELCOME_BONUS",
+        "CONTEST_REWARD",
+    }
+)
+
+
+def is_capital_transfer_income_type(income_type: str | None) -> bool:
+    """Return True for Binance income types representing external/capital transfers."""
+    it = (income_type or "").upper().strip()
+    if not it:
+        return True
+    if it in TRADING_INCOME_TYPES:
+        return False
+    if it in CAPITAL_TRANSFER_INCOME_TYPES:
+        return True
+    return any(tok in it for tok in ("TRANSFER", "DEPOSIT", "WITHDRAW"))
+
 
 def _client_id(tag: str = "o") -> str:
     return f"ta_{tag}_{uuid.uuid4().hex[:12]}"
@@ -115,7 +157,7 @@ class BinanceLiveBroker:
         self._exchange: Any | None = ccxt_client
         self._injected_client = ccxt_client is not None
         self._creds_key: tuple[str, str, str, str] | None = None
-        self._balance_cache: tuple[float, Decimal, Decimal | None] | None = None
+        self._balance_cache: tuple[float, Decimal, Decimal, Decimal | None] | None = None
         self.symbol_rules: dict[str, SymbolRules] = {}
 
     async def _credentials(self) -> tuple[str, str]:
@@ -260,18 +302,17 @@ class BinanceLiveBroker:
                 raise
         await ex.set_leverage(int(leverage), ccxt_sym)
 
-    async def fetch_exchange_usdt_balances(
+    async def fetch_exchange_usdt_snapshot(
         self, *, force_refresh: bool = False
-    ) -> tuple[Decimal, Decimal]:
-        """Fetch live Binance USDT (available_balance, wallet_balance) via CCXT."""
+    ) -> tuple[Decimal, Decimal, Decimal | None]:
+        """Fetch live Binance USDT (available_balance, wallet_balance, unrealized_pnl) via CCXT."""
         now_mono = time.monotonic()
         if (
             not force_refresh
             and self._balance_cache is not None
             and now_mono - self._balance_cache[0] < 5.0
-            and self._balance_cache[2] is not None
         ):
-            return self._balance_cache[1], self._balance_cache[2]
+            return self._balance_cache[1], self._balance_cache[2], self._balance_cache[3]
 
         ex = await self._get_exchange()
         bal = await ex.fetch_balance()
@@ -294,13 +335,36 @@ class BinanceLiveBroker:
         else:
             ex_wallet = avail
 
-        self._balance_cache = (now_mono, avail, ex_wallet)
+        ex_unrealized: Decimal | None = None
+        if usdt_raw is not None and usdt_raw.get("unrealizedProfit") is not None:
+            ex_unrealized = D(usdt_raw["unrealizedProfit"])
+        elif info.get("totalUnrealizedProfit") is not None:
+            ex_unrealized = D(info["totalUnrealizedProfit"])
+
+        self._balance_cache = (now_mono, avail, ex_wallet, ex_unrealized)
+        return avail, ex_wallet, ex_unrealized
+
+    async def fetch_exchange_usdt_balances(
+        self, *, force_refresh: bool = False
+    ) -> tuple[Decimal, Decimal]:
+        """Fetch live Binance USDT (available_balance, wallet_balance) via CCXT."""
+        avail, ex_wallet, _ = await self.fetch_exchange_usdt_snapshot(force_refresh=force_refresh)
         return avail, ex_wallet
+
+    async def get_server_time_ms(self) -> int:
+        """Return best-effort Binance server time in milliseconds."""
+        local_ms = int(time.time() * 1000)
+        try:
+            ex = self._exchange or await self._get_exchange()
+            diff = int(getattr(ex, "timeDifference", 0) or 0)
+            return local_ms + diff
+        except Exception:
+            return local_ms
 
     async def fetch_transfer_incomes(
         self, since_ms: int | None = None, limit: int = 1000
     ) -> list[dict[str, Any]]:
-        """Fetch Binance USDT-M TRANSFER income records ordered chronologically."""
+        """Fetch Binance USDT-M capital transfer income records (all non-trading types)."""
         ex = await self._get_exchange()
         fn = getattr(ex, "fapiprivate_get_income", None) or getattr(
             ex, "fapiPrivateGetIncome", None
@@ -308,52 +372,96 @@ class BinanceLiveBroker:
         if fn is None:
             logger.warning("CCXT client does not expose fapiprivate_get_income; skipping transfer sync")
             return []
-        params: dict[str, Any] = {
-            "incomeType": "TRANSFER",
-            "limit": int(limit),
-        }
-        if since_ms is not None:
-            params["startTime"] = int(since_ms)
-        rows = await fn(params)
-        items: list[dict[str, Any]] = []
-        for r in rows or []:
-            if not isinstance(r, dict):
-                continue
-            if str(r.get("asset", "")).upper() != "USDT":
-                continue
-            amount = D(r.get("income", "0"))
-            if amount == Decimal("0"):
-                continue
-            time_ms = int(D(r.get("time", 0)))
-            tran_id = str(r.get("tranId") or f"{time_ms}_{format(amount, 'f')}")
-            items.append(
-                {
+
+        items_by_id: dict[str, dict[str, Any]] = {}
+        cur_start = int(since_ms) if since_ms is not None else None
+        max_pages = 10
+        page_limit = int(limit)
+
+        for _ in range(max_pages):
+            params: dict[str, Any] = {"limit": page_limit}
+            if cur_start is not None:
+                params["startTime"] = cur_start
+            rows = await fn(params)
+            if not rows:
+                break
+
+            max_page_time = -1
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                time_ms = int(D(r.get("time", 0)))
+                if time_ms > max_page_time:
+                    max_page_time = time_ms
+                if str(r.get("asset", "")).upper() != "USDT":
+                    continue
+                income_type = str(r.get("incomeType") or "TRANSFER").upper().strip()
+                if not is_capital_transfer_income_type(income_type):
+                    continue
+                amount = D(r.get("income", "0"))
+                if amount == Decimal("0"):
+                    continue
+                raw_tid = r.get("tranId")
+                tran_id = (
+                    str(raw_tid)
+                    if raw_tid not in (None, "")
+                    else f"{income_type}_{time_ms}_{format(amount, 'f')}"
+                )
+                items_by_id[tran_id] = {
                     "tran_id": tran_id,
                     "amount": amount,
                     "time_ms": time_ms,
-                    "info": str(r.get("info") or "TRANSFER"),
+                    "income_type": income_type,
+                    "info": str(r.get("info") or income_type),
                 }
-            )
+
+            if len(rows) < page_limit or cur_start is None or max_page_time < cur_start:
+                break
+            cur_start = max_page_time + 1
+
+        items = list(items_by_id.values())
         items.sort(key=lambda x: (x["time_ms"], x["tran_id"]))
         return items
 
     async def get_account_balance(self) -> AccountBalance:
         acc = await self.repo.get_capital_account(ExecutionMode.LIVE)
-        realized, unrealized_db, fees, funding = await self.repo.get_aggregate_pnl(ExecutionMode.LIVE)
-        avail, ex_wallet = await self.fetch_exchange_usdt_balances(force_refresh=False)
+        realized_db, unrealized_db, fees, funding = await self.repo.get_aggregate_pnl(ExecutionMode.LIVE)
         open_positions = await self.repo.list_open_positions(ExecutionMode.LIVE)
         used_margin = sum((p.margin_used_usdt for p in open_positions), Decimal("0"))
-        wallet = acc.principal_usdt + (realized - acc.withdrawn_profit_usdt)
-        return AccountBalance(
-            total_wallet_balance=wallet,
-            available_balance=avail,
-            used_margin=used_margin,
-            unrealized_pnl=unrealized_db,
-            realized_pnl=realized,
-            fees_paid=fees,
-            funding_paid=funding,
-            exchange_wallet_balance=ex_wallet,
-        )
+        try:
+            avail, ex_wallet, ex_unrealized = await self.fetch_exchange_usdt_snapshot(
+                force_refresh=False
+            )
+            eff_unrealized = ex_unrealized if ex_unrealized is not None else unrealized_db
+            if acc.last_transfer_sync_ms is not None:
+                true_realized = ex_wallet - acc.principal_usdt + acc.withdrawn_profit_usdt
+            elif ex_wallet == Decimal("0") and acc.principal_usdt == Decimal("0"):
+                true_realized = Decimal("0")
+            else:
+                true_realized = realized_db
+            return AccountBalance(
+                total_wallet_balance=ex_wallet,
+                available_balance=avail,
+                used_margin=used_margin,
+                unrealized_pnl=eff_unrealized,
+                realized_pnl=true_realized,
+                fees_paid=fees,
+                funding_paid=funding,
+                exchange_wallet_balance=ex_wallet,
+            )
+        except Exception as exc:
+            logger.warning("Falling back to local DB balance for LIVE mode: %s", exc)
+            wallet = acc.principal_usdt + (realized_db - acc.withdrawn_profit_usdt)
+            return AccountBalance(
+                total_wallet_balance=wallet,
+                available_balance=max(Decimal("0"), wallet - used_margin),
+                used_margin=used_margin,
+                unrealized_pnl=unrealized_db,
+                realized_pnl=realized_db,
+                fees_paid=fees,
+                funding_paid=funding,
+                exchange_wallet_balance=None,
+            )
 
     async def get_exchange_positions_raw(self) -> list[dict[str, Any]]:
         ex = await self._get_exchange()

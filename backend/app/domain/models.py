@@ -432,6 +432,7 @@ class CapitalAccount:
     day_start_equity_usdt: Decimal = Decimal("1000")
     day_start_date_utc: str = ""
     last_transfer_sync_ms: int | None = None
+    sync_floor_ms: int | None = None
     updated_at: str = field(default_factory=utc_now_iso)
 
 

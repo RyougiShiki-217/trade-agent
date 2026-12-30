@@ -103,13 +103,12 @@ export interface CapitalStatus {
   total_deposited_usdt: number;
   total_withdrawn_usdt: number;
   net_contributed_usdt: number;
-  max_withdrawable_usdt: number;
   used_margin_usdt: number;
-  pending_entry_margin_usdt: number;
   has_ledger_activity: boolean;
   exchange_wallet_balance_usdt: number | null;
   exchange_available_balance_usdt: number | null;
   last_transfer_sync_ms: number | null;
+  sync_floor_ms?: number | null;
 }
 
 export interface ActivePosition {

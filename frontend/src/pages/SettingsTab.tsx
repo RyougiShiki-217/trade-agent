@@ -218,7 +218,9 @@ export function SettingsTab({
         body: JSON.stringify({
           capital_mode: capitalMode,
           strategy_style: strategyStyle,
-          ...(!config.has_ledger_activity ? { initial_principal_usdt: Number(principal) } : {}),
+          ...(config.execution_mode === "PAPER" && !config.has_ledger_activity
+            ? { initial_principal_usdt: Number(principal) }
+            : {}),
           whitelist_symbols: whitelist.split(",").map((s: string) => s.trim().toUpperCase()).filter(Boolean),
           risk_params: risk,
           chief_llm: {
@@ -490,17 +492,27 @@ export function SettingsTab({
         </div>
         <div className="form-grid">
           <div className="field">
-            <label>指派本金配额 (USDT)</label>
+            <label>
+              {config.execution_mode === "LIVE"
+                ? "账户本金 (USDT · 币安自动同步)"
+                : "模拟盘初始本金 (USDT)"}
+            </label>
             <input
               type="number"
               value={principal}
-              disabled={Boolean(config.has_ledger_activity)}
+              disabled={config.execution_mode === "LIVE" || Boolean(config.has_ledger_activity)}
               onChange={(e) => { setPrincipal(e.target.value); setDirty(true); }}
             />
-            {config.has_ledger_activity && (
+            {config.execution_mode === "LIVE" ? (
               <div className="text-dim" style={{ fontSize: 11, marginTop: 4 }}>
-                已有交易或划转记录，请前往「总览控制台」通过「入金 / 出金」或「同步币安」调整资金
+                实盘模式直接以币安 U 本位合约账户全部 USDT 为准，自动识别划转入出金（推荐使用独立子账户）
               </div>
+            ) : (
+              config.has_ledger_activity && (
+                <div className="text-dim" style={{ fontSize: 11, marginTop: 4 }}>
+                  模拟盘已有交易记录，如需调整本金请点击上方「重置模拟盘」
+                </div>
+              )
             )}
           </div>
           <div className="field">
@@ -831,16 +843,22 @@ export function SettingsTab({
               不可逆操作：不保留本地备份文件；提交后会先等待所有在途 AI 与网络任务完成再执行清理。
             </p>
 
-            {resetScope !== "FACTORY_RESET" && (
+            {resetScope === "LIVE_LEDGER" && (
+              <div className="text-dim" style={{ fontSize: 12, marginBottom: 12, lineHeight: 1.5 }}>
+                实盘账本重置后无需手动填写本金，下次连接币安时会自动按当前 U 本位合约账户全部 USDT 重新初始化起点。
+              </div>
+            )}
+
+            {resetScope === "ALL_LEDGERS" && (
               <div className="field" style={{ marginBottom: 12 }}>
-                <label>重置后初始本金 (USDT，留空保持当前本金)</label>
+                <label>重置后初始本金 (USDT，实盘将自动同步币安余额，留空保持当前值)</label>
                 <input
                   type="number"
                   step="any"
                   min="0"
                   value={resetPrincipal}
                   onChange={(e) => setResetPrincipal(e.target.value)}
-                  placeholder="例如：50（留空则保持不变）"
+                  placeholder="例如：1000（留空则保持不变）"
                 />
               </div>
             )}

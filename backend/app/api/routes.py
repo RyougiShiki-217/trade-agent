@@ -38,7 +38,6 @@ from app.domain.enums import (
     ResetScope,
     StrategyStyle,
     ThesisStatus,
-    TransferType,
 )
 from app.domain.models import (
     D,
@@ -156,6 +155,14 @@ async def dashboard_summary(request: Request, _user: str = Depends(require_auth)
     orch = _orch(request)
     cfg = await orch.repo.get_config()
     acc = await orch.repo.get_capital_account(cfg.execution_mode)
+    if (
+        cfg.execution_mode == ExecutionMode.LIVE
+        and acc.last_transfer_sync_ms is None
+        and orch._has_live_exchange_access(cfg)
+        and not orch.scheduler.execution_lock().locked()
+    ):
+        await orch.sync_live_transfers(raise_on_error=False)
+        acc = await orch.repo.get_capital_account(cfg.execution_mode)
     total_dep, total_wd = await orch.repo.get_transfer_totals(cfg.execution_mode)
     has_act = await orch.repo.has_ledger_activity(cfg.execution_mode)
     broker = orch.current_broker_sync()
@@ -675,10 +682,15 @@ async def update_config(
     if body.initial_principal_usdt is not None:
         new_p = D(body.initial_principal_usdt)
         if new_p != cfg.initial_principal_usdt:
+            if cfg.execution_mode == ExecutionMode.LIVE:
+                raise HTTPException(
+                    status_code=400,
+                    detail="实盘模式下资金由币安 U 本位合约账户自动同步，无需手动修改初始本金",
+                )
             if await orch.repo.has_ledger_activity(cfg.execution_mode):
                 raise HTTPException(
                     status_code=400,
-                    detail="当前模式已有交易或划转记录，请使用总览页的「入金 / 出金」功能调整资金",
+                    detail="模拟盘已有交易记录，请使用「重置模拟盘」重新设置模拟本金",
                 )
             today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             updates["initial_principal_usdt"] = new_p
@@ -757,6 +769,22 @@ async def update_config(
 
     new_cfg = await orch.repo.update_config(**updates)
     await orch.apply_network_config()
+    binance_changed = any(
+        (
+            body.binance_api_key,
+            body.binance_api_secret,
+            body.binance_env is not None and body.binance_env.upper().strip() != cfg.binance_env.value,
+            body.proxy_url is not None,
+            body.clear_proxy,
+        )
+    )
+    if (
+        binance_changed
+        and new_cfg.execution_mode == ExecutionMode.LIVE
+        and orch._has_live_exchange_access(new_cfg)
+    ):
+        orch.live_broker._balance_cache = None
+        await orch.sync_live_transfers(raise_on_error=False)
     has_act = await orch.repo.has_ledger_activity(new_cfg.execution_mode)
     return _serialize_config_masked(new_cfg, box, has_ledger_activity=has_act)
 
@@ -965,52 +993,11 @@ async def database_reset(
     return res
 
 
-# ── Capital Transfers & Binance Sync ─────────────────────────────────────────
-
-class CapitalTransferBody(BaseModel):
-    type: Literal["DEPOSIT", "WITHDRAW"]
-    amount_usdt: float = Field(gt=0)
-    note: str = Field(default="", max_length=200)
-
+# ── Capital Status & Binance Auto-Sync ───────────────────────────────────────
 
 @router.get("/api/capital/status")
 async def capital_status(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
     return await _orch(request).get_capital_status(refresh_exchange=True)
-
-
-@router.post("/api/capital/transfer")
-async def capital_transfer(
-    body: CapitalTransferBody, request: Request, _user: str = Depends(require_auth)
-) -> dict[str, Any]:
-    try:
-        tr = await _orch(request).record_capital_transfer(
-            TransferType(body.type),
-            D(body.amount_usdt),
-            note=body.note,
-        )
-        return {
-            "ok": True,
-            "transfer": {
-                "id": tr.id,
-                "mode": tr.mode.value,
-                "type": tr.transfer_type.value,
-                "source": tr.source.value,
-                "exchange_tran_id": tr.exchange_tran_id,
-                "amount_usdt": round(float(tr.amount_usdt), 2),
-                "from_profit_usdt": round(float(tr.from_profit_usdt), 2),
-                "from_principal_usdt": round(float(tr.from_principal_usdt), 2),
-                "principal_before": round(float(tr.principal_before), 2),
-                "principal_after": round(float(tr.principal_after), 2),
-                "equity_before": round(float(tr.equity_before), 2),
-                "equity_after": round(float(tr.equity_after), 2),
-                "nav_before": round(float(tr.nav_before), 4),
-                "nav_after": round(float(tr.nav_after), 4),
-                "note": tr.note,
-                "created_at": tr.created_at,
-            },
-        }
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/api/capital/sync-binance")
@@ -1018,16 +1005,6 @@ async def capital_sync_binance(request: Request, _user: str = Depends(require_au
     try:
         return await _orch(request).sync_live_transfers(raise_on_error=True)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-
-@router.post("/api/capital/init-from-binance")
-async def capital_init_from_binance(
-    request: Request, _user: str = Depends(require_auth)
-) -> dict[str, Any]:
-    try:
-        return await _orch(request).init_live_principal_from_binance()
-    except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 

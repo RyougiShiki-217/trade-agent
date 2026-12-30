@@ -194,6 +194,7 @@ class Repository:
 
     @staticmethod
     def _row_to_capital_account(r: Any) -> CapitalAccount:
+        cols = set(r.keys())
         return CapitalAccount(
             mode=ExecutionMode(r["mode"]),
             principal_usdt=D(r["principal_usdt"]),
@@ -204,6 +205,11 @@ class Repository:
             day_start_date_utc=str(r["day_start_date_utc"]),
             last_transfer_sync_ms=(
                 int(r["last_transfer_sync_ms"]) if r["last_transfer_sync_ms"] is not None else None
+            ),
+            sync_floor_ms=(
+                int(r["sync_floor_ms"])
+                if "sync_floor_ms" in cols and r["sync_floor_ms"] is not None
+                else None
             ),
             updated_at=str(r["updated_at"]),
         )
@@ -225,6 +231,7 @@ class Repository:
             day_start_equity_usdt=cfg.day_start_equity_usdt,
             day_start_date_utc=cfg.day_start_date_utc,
             last_transfer_sync_ms=None,
+            sync_floor_ms=None,
             updated_at=utc_now_iso(),
         )
         return await self.upsert_capital_account(acc, mirror_to_config=False)
@@ -238,8 +245,8 @@ class Repository:
             INSERT INTO capital_accounts (
                 mode, principal_usdt, withdrawn_profit_usdt, nav_shares,
                 hwm_equity_usdt, day_start_equity_usdt, day_start_date_utc,
-                last_transfer_sync_ms, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_transfer_sync_ms, sync_floor_ms, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(mode) DO UPDATE SET
                 principal_usdt = excluded.principal_usdt,
                 withdrawn_profit_usdt = excluded.withdrawn_profit_usdt,
@@ -248,6 +255,7 @@ class Repository:
                 day_start_equity_usdt = excluded.day_start_equity_usdt,
                 day_start_date_utc = excluded.day_start_date_utc,
                 last_transfer_sync_ms = excluded.last_transfer_sync_ms,
+                sync_floor_ms = excluded.sync_floor_ms,
                 updated_at = excluded.updated_at
             """,
             (
@@ -259,6 +267,7 @@ class Repository:
                 float(D(acc.day_start_equity_usdt)),
                 acc.day_start_date_utc,
                 int(acc.last_transfer_sync_ms) if acc.last_transfer_sync_ms is not None else None,
+                int(acc.sync_floor_ms) if acc.sync_floor_ms is not None else None,
                 acc.updated_at,
             ),
         )

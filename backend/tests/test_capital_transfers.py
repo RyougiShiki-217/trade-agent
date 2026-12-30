@@ -1,11 +1,10 @@
-"""Tests for deposit/withdrawal accounting, NAV/TWR, Rule 6 scaling, and LIVE Binance transfer sync."""
+"""Tests for Binance dedicated-account auto-sync, multi-type income sync, NAV/TWR, and manual transfer removal."""
 
 from __future__ import annotations
 
-import os
+import asyncio
 import time
 import uuid
-from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -21,26 +20,27 @@ from app.domain.enums import (
     CapitalMode,
     EngineState,
     ExecutionMode,
-    OrderPurpose,
-    OrderSide,
-    OrderStatus,
-    OrderType,
     PositionStatus,
     Side,
     ThesisStatus,
     TransferSource,
     TransferType,
+    TriggerType,
 )
 from app.domain.models import (
-    Order,
+    CapitalAccount,
     Position,
     TPStage,
     TradeThesis,
     utc_now_iso,
 )
-from app.execution.binance_live_broker import BinanceLiveBroker
+from app.execution.binance_live_broker import (
+    BinanceLiveBroker,
+    is_capital_transfer_income_type,
+)
 from app.main import create_app
 from app.orchestrator import TradingOrchestrator
+from app.scheduler.wakeup_scheduler import WakeupEvent
 
 
 async def _seed_closed_pnl(repo: Repository, mode: ExecutionMode, realized_pnl: Decimal) -> None:
@@ -94,13 +94,22 @@ async def _seed_closed_pnl(repo: Repository, mode: ExecutionMode, realized_pnl: 
 
 
 class _MockTransferCCXT:
-    """Minimal fake CCXT binanceusdm client supporting balance + income(TRANSFER)."""
+    """Minimal fake CCXT binanceusdm client supporting balance + unfiltered income()."""
 
-    def __init__(self, wallet: float = 500.0, avail: float = 500.0) -> None:
+    def __init__(
+        self,
+        wallet: float = 500.0,
+        avail: float = 500.0,
+        unrealized: float | None = 0.0,
+    ) -> None:
         self.wallet = wallet
         self.avail = avail
+        self.unrealized = unrealized
+        self.timeDifference = 0
         self.incomes: list[dict[str, Any]] = []
         self.income_calls: int = 0
+        self.last_income_params: dict[str, Any] | None = None
+        self.emergency_closed: bool = False
 
     async def load_time_difference(self) -> int:
         return 0
@@ -135,34 +144,45 @@ class _MockTransferCCXT:
     async def fetch_positions(self) -> list[dict[str, Any]]:
         return []
 
-    async def fetch_open_orders(self, symbol: str | None = None, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    async def fetch_open_orders(
+        self, symbol: str | None = None, params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
         return []
 
     async def fetch_balance(self) -> dict[str, Any]:
+        asset_entry: dict[str, Any] = {
+            "asset": "USDT",
+            "walletBalance": str(self.wallet),
+            "availableBalance": str(self.avail),
+        }
+        info: dict[str, Any] = {
+            "totalWalletBalance": str(self.wallet),
+            "assets": [asset_entry],
+        }
+        if self.unrealized is not None:
+            asset_entry["unrealizedProfit"] = str(self.unrealized)
+            info["totalUnrealizedProfit"] = str(self.unrealized)
         return {
             "USDT": {"free": self.avail, "total": self.wallet},
-            "info": {
-                "totalWalletBalance": str(self.wallet),
-                "assets": [
-                    {
-                        "asset": "USDT",
-                        "walletBalance": str(self.wallet),
-                        "availableBalance": str(self.avail),
-                    }
-                ],
-            },
+            "info": info,
         }
 
     async def fapiprivate_get_income(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         self.income_calls += 1
+        self.last_income_params = dict(params)
         start_time = int(params.get("startTime", 0))
-        return [r for r in self.incomes if int(r["time"]) >= start_time]
+        limit = int(params.get("limit", 1000))
+        matched = [r for r in self.incomes if int(r["time"]) >= start_time]
+        matched.sort(key=lambda r: int(r["time"]))
+        return matched[:limit]
 
     async def close(self) -> None:
         return None
 
 
-def _make_orch(tmp_path: Path, live_client: _MockTransferCCXT | None = None) -> tuple[Database, TradingOrchestrator]:
+def _make_orch(
+    tmp_path: Path, live_client: _MockTransferCCXT | None = None
+) -> tuple[Database, TradingOrchestrator]:
     db = Database(tmp_path / "test.db")
     box = SecretBox(data_dir=tmp_path)
     live_broker = (
@@ -174,339 +194,429 @@ def _make_orch(tmp_path: Path, live_client: _MockTransferCCXT | None = None) -> 
     return db, orch
 
 
-@pytest.mark.asyncio
-async def test_deposit_nav_no_dilution_and_proportional_drawdown(tmp_path: Path) -> None:
-    db, orch = _make_orch(tmp_path)
-    await db.connect()
-    try:
-        await orch.reset_paper(Decimal("100"))
-        # Earn +20 USDT => equity 120, NAV 1.2000 (+20%)
-        await _seed_closed_pnl(orch.repo, ExecutionMode.PAPER, Decimal("20"))
-        await orch.check_and_enforce_drawdown()
+def test_income_type_classifier() -> None:
+    for inc in (
+        "TRANSFER",
+        "INTERNAL_TRANSFER",
+        "COIN_SWAP_DEPOSIT",
+        "COIN_SWAP_WITHDRAW",
+        "CROSS_COLLATERAL_TRANSFER",
+        "AUTO_EXCHANGE",
+        "WELCOME_BONUS",
+        "CONTEST_REWARD",
+        "SUB_ACCOUNT_TRANSFER",
+        "",
+    ):
+        assert is_capital_transfer_income_type(inc) is True
 
-        st_before = await orch.get_capital_status()
-        assert st_before["equity_total_usdt"] == 120.0
-        assert st_before["nav"] == 1.2
-        assert st_before["twr_return_pct"] == 20.0
-
-        # Deposit +400 USDT => equity 520, NAV stays 1.2000, TWR stays +20.0%
-        tr = await orch.record_capital_transfer(
-            TransferType.DEPOSIT, Decimal("400"), note="月度定投"
-        )
-        assert tr.nav_before == tr.nav_after.quantize(Decimal("0.0001")) or abs(tr.nav_after - tr.nav_before) < Decimal("0.0001")
-        st_after = await orch.get_capital_status()
-        assert st_after["principal_usdt"] == 500.0
-        assert st_after["equity_total_usdt"] == 520.0
-        assert st_after["sizing_base_usdt"] == 520.0
-        assert st_after["nav"] == 1.2
-        assert st_after["twr_return_pct"] == 20.0
-
-        # Now test depositing while in -15% drawdown preserves exact 15% drawdown %
-        acc = await orch.repo.get_capital_account(ExecutionMode.PAPER)
-        assert acc.hwm_equity_usdt == Decimal("520")
-        # Simulate losing 78 USDT from 520 => 442 (-15.0% drawdown)
-        await _seed_closed_pnl(orch.repo, ExecutionMode.PAPER, Decimal("-78"))
-        await orch.record_capital_transfer(TransferType.DEPOSIT, Decimal("200"), note="回撤加仓")
-        acc2 = await orch.repo.get_capital_account(ExecutionMode.PAPER)
-        # Active equity went 442 -> 642; scale = 642/442; drawdown must still be 15.00%
-        dd_pct = ((acc2.hwm_equity_usdt - Decimal("642")) / acc2.hwm_equity_usdt) * Decimal("100")
-        assert abs(dd_pct - Decimal("15")) < Decimal("0.01")
-
-        # Same-day additional drop crossing daily_dd_pct (6%) triggers cooldown immediately
-        await orch.repo.update_config(engine_state=EngineState.RUNNING)
-        await _seed_closed_pnl(orch.repo, ExecutionMode.PAPER, Decimal("-60"))
-        await orch.check_and_enforce_drawdown()
-        cfg_after = await orch.repo.get_config()
-        assert cfg_after.engine_state == EngineState.COOLDOWN_DAILY_LOSS
-    finally:
-        await db.close()
+    for inc in (
+        "REALIZED_PNL",
+        "FUNDING_FEE",
+        "COMMISSION",
+        "COMMISSION_REBATE",
+        "API_REBATE",
+        "REFERRAL_KICKBACK",
+        "INSURANCE_CLEAR",
+        "DELIVERED_SETTLEMENT",
+        "BFUSD_REWARD",
+        "OPTIONS_PREMIUM_FEE",
+        "OPTIONS_SETTLE_PROFIT",
+    ):
+        assert is_capital_transfer_income_type(inc) is False
 
 
 @pytest.mark.asyncio
-async def test_large_withdrawal_never_triggers_false_circuit_breaker(tmp_path: Path) -> None:
-    db, orch = _make_orch(tmp_path)
+async def test_auto_bootstrap_on_switch_live_and_pre_bootstrap_exclusion(tmp_path: Path) -> None:
+    now_ms = int(time.time() * 1000)
+    mock_ccxt = _MockTransferCCXT(wallet=500.0, avail=500.0)
+    # Transfer 2 seconds BEFORE bootstrap must be excluded by sync_floor_ms
+    mock_ccxt.incomes.append(
+        {
+            "symbol": "",
+            "incomeType": "TRANSFER",
+            "income": "500.0",
+            "asset": "USDT",
+            "time": now_ms - 2_000,
+            "info": "INITIAL_FUNDING",
+            "tranId": "tran_pre_2s",
+        }
+    )
+    db, orch = _make_orch(tmp_path, live_client=mock_ccxt)
     await db.connect()
     try:
-        await orch.reset_paper(Decimal("500"))
-        await orch.repo.update_config(engine_state=EngineState.RUNNING)
-        # Lose 50 USDT on a prior day => equity 450 (-10% total dd < 25% max_dd, 0% daily dd today)
-        await _seed_closed_pnl(orch.repo, ExecutionMode.PAPER, Decimal("-50"))
-        acc0 = await orch.repo.get_capital_account(ExecutionMode.PAPER)
-        acc0.day_start_equity_usdt = Decimal("450")
-        await orch.repo.upsert_capital_account(acc0, mirror_to_config=True)
-        await orch.check_and_enforce_drawdown()
+        await orch.switch_mode(ExecutionMode.LIVE)
+        acc = await orch.repo.get_capital_account(ExecutionMode.LIVE)
+        assert acc.principal_usdt == Decimal("500")
+        assert acc.hwm_equity_usdt == Decimal("500")
+        assert acc.nav_shares == Decimal("500")
+        assert acc.sync_floor_ms is not None
+        assert acc.last_transfer_sync_ms is not None
 
-        # Withdraw 300 USDT => equity 150 (naive unscaled HWM 500 would falsely show -70% dd & HALT!)
-        await orch.record_capital_transfer(TransferType.WITHDRAW, Decimal("300"), note="大额提现")
-        acc = await orch.repo.get_capital_account(ExecutionMode.PAPER)
-        dd_pct = ((acc.hwm_equity_usdt - Decimal("150")) / acc.hwm_equity_usdt) * Decimal("100")
-        assert abs(dd_pct - Decimal("10")) < Decimal("0.01")
+        # Running sync immediately must NOT replay the transfer from 2s before bootstrap
+        res = await orch.sync_live_transfers(raise_on_error=True)
+        assert res["synced"] == 0
+        assert mock_ccxt.last_income_params is not None
+        assert "incomeType" not in mock_ccxt.last_income_params
 
-        # Must NOT trigger false circuit breaker or false daily cooldown!
-        await orch.check_and_enforce_drawdown()
-        cfg = await orch.repo.get_config()
-        assert cfg.engine_state == EngineState.RUNNING
-    finally:
-        await db.close()
-
-
-@pytest.mark.asyncio
-async def test_simple_mode_withdraws_locked_profit_first(tmp_path: Path) -> None:
-    db, orch = _make_orch(tmp_path)
-    await db.connect()
-    try:
-        await orch.reset_paper(Decimal("500"))
-        await orch.repo.update_config(capital_mode=CapitalMode.SIMPLE)
-        await _seed_closed_pnl(orch.repo, ExecutionMode.PAPER, Decimal("100"))
-
-        st0 = await orch.get_capital_status()
-        assert st0["locked_profit_usdt"] == 100.0
-        assert st0["active_equity_usdt"] == 500.0
-
-        # Withdraw 80 USDT -> strictly from locked profit, principal & HWM untouched
-        tr1 = await orch.record_capital_transfer(TransferType.WITHDRAW, Decimal("80"), note="提利")
-        assert tr1.from_profit_usdt == Decimal("80")
-        assert tr1.from_principal_usdt == Decimal("0")
-        assert tr1.principal_after == Decimal("500")
-        st1 = await orch.get_capital_status()
-        assert st1["locked_profit_usdt"] == 20.0
-        assert st1["active_equity_usdt"] == 500.0
-        assert st1["withdrawn_profit_usdt"] == 80.0
-        acc1 = await orch.repo.get_capital_account(ExecutionMode.PAPER)
-        assert acc1.hwm_equity_usdt == Decimal("500")
-
-        # Withdraw 70 USDT -> remaining 20 profit + 50 principal
-        tr2 = await orch.record_capital_transfer(TransferType.WITHDRAW, Decimal("70"), note="超额提现")
-        assert tr2.from_profit_usdt == Decimal("20")
-        assert tr2.from_principal_usdt == Decimal("50")
-        assert tr2.principal_after == Decimal("450")
-        st2 = await orch.get_capital_status()
-        assert st2["locked_profit_usdt"] == 0.0
-        assert st2["active_equity_usdt"] == 450.0
-        assert st2["withdrawn_profit_usdt"] == 100.0
-    finally:
-        await db.close()
-
-
-@pytest.mark.asyncio
-async def test_withdrawal_safety_guards_with_open_position_and_pending_order(tmp_path: Path) -> None:
-    db, orch = _make_orch(tmp_path)
-    await db.connect()
-    try:
-        await orch.reset_paper(Decimal("200"))
-        now = utc_now_iso()
-        th_id = str(uuid.uuid4())
-        pos_id = str(uuid.uuid4())
-        await orch.repo.upsert_thesis(
-            TradeThesis(
-                id=th_id,
-                mode=ExecutionMode.PAPER,
-                symbol="SOLUSDT",
-                side=Side.LONG,
-                status=ThesisStatus.ACTIVE,
-                market_regime="TREND",
-                htf_bias="BULL",
-                entry_logic="open pos",
-                invalidation_price=Decimal("90"),
-                tp_stages=[],
-                expected_horizon="4h",
-                confidence=0.7,
-                latest_management_note=None,
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        # Open position using 80 USDT margin and -20 USDT unrealized loss
-        await orch.repo.upsert_position(
-            Position(
-                id=pos_id,
-                thesis_id=th_id,
-                mode=ExecutionMode.PAPER,
-                symbol="SOLUSDT",
-                side=Side.LONG,
-                status=PositionStatus.OPEN,
-                leverage=5,
-                margin_mode="ISOLATED",
-                qty_open=Decimal("4"),
-                qty_remaining=Decimal("4"),
-                avg_entry_price=Decimal("100"),
-                avg_exit_price=None,
-                initial_stop_loss=Decimal("90"),
-                current_stop_loss=Decimal("90"),
-                liquidation_price=Decimal("80"),
-                margin_used_usdt=Decimal("80"),
-                initial_risk_usdt=Decimal("40"),
-                realized_pnl_usdt=Decimal("0"),
-                unrealized_pnl_usdt=Decimal("-20"),
-                opened_at=now,
-            )
-        )
-        # Pending limit entry requiring 40 USDT margin (200 * 1 / 5 = 40)
-        await orch.repo.upsert_order(
-            Order(
-                id=str(uuid.uuid4()),
-                client_order_id="ta_lim_guard_1",
-                exchange_order_id="ex_1",
-                position_id=None,
-                thesis_id=th_id,
-                mode=ExecutionMode.PAPER,
-                symbol="SOLUSDT",
-                order_purpose=OrderPurpose.ENTRY,
-                order_type=OrderType.LIMIT,
-                side=OrderSide.BUY,
-                reduce_only=False,
-                requested_price=Decimal("100"),
-                stop_price=None,
-                avg_fill_price=None,
-                qty=Decimal("2"),
-                status=OrderStatus.NEW,
-                leverage=5,
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        # used_total = 80 + 40 = 120; safety cushion = 6; loss buf = 20; min_res = 1 => max_w = 200 - 120 - 20 - 6 - 1 = 53
         st = await orch.get_capital_status()
-        assert st["max_withdrawable_usdt"] == 53.0
-
-        with pytest.raises(ValueError, match="超过当前最大可提金额"):
-            await orch.record_capital_transfer(TransferType.WITHDRAW, Decimal("60"))
-
-        tr = await orch.record_capital_transfer(TransferType.WITHDRAW, Decimal("50"))
-        assert tr.principal_after == Decimal("150")
+        assert st["principal_usdt"] == 500.0
+        assert st["equity_total_usdt"] == 500.0
+        assert st["exchange_wallet_balance_usdt"] == 500.0
+        assert st["nav"] == 1.0
+        assert "max_withdrawable_usdt" not in st
     finally:
         await db.close()
 
 
 @pytest.mark.asyncio
-async def test_live_binance_transfer_sync_idempotency_and_watermark(tmp_path: Path) -> None:
+async def test_empty_subaccount_bootstraps_when_funded_later(tmp_path: Path) -> None:
+    mock_ccxt = _MockTransferCCXT(wallet=0.0, avail=0.0)
+    db, orch = _make_orch(tmp_path, live_client=mock_ccxt)
+    await db.connect()
+    try:
+        await orch.switch_mode(ExecutionMode.LIVE)
+        st0 = await orch.get_capital_status()
+        assert st0["principal_usdt"] == 0.0
+        assert st0["equity_total_usdt"] == 0.0
+        assert st0["last_transfer_sync_ms"] is None
+
+        # Fund sub-account with 100 USDT later
+        now_ms = int(time.time() * 1000)
+        mock_ccxt.wallet = 100.0
+        mock_ccxt.avail = 100.0
+        mock_ccxt.incomes.append(
+            {
+                "symbol": "",
+                "incomeType": "INTERNAL_TRANSFER",
+                "income": "100.0",
+                "asset": "USDT",
+                "time": now_ms,
+                "info": "SUB_INIT",
+                "tranId": "tran_init_100",
+            }
+        )
+        res = await orch.sync_live_transfers(raise_on_error=True)
+        assert res["bootstrapped"] is True
+        assert res["principal_usdt"] == 100.0
+
+        st1 = await orch.get_capital_status()
+        assert st1["principal_usdt"] == 100.0
+        assert st1["equity_total_usdt"] == 100.0
+        assert st1["nav"] == 1.0
+        acc = await orch.repo.get_capital_account(ExecutionMode.LIVE)
+        assert acc.hwm_equity_usdt == Decimal("100")
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_exchange_source_of_truth_balance_reflects_fees_and_funding(tmp_path: Path) -> None:
+    mock_ccxt = _MockTransferCCXT(wallet=500.0, avail=450.0, unrealized=12.5)
+    db, orch = _make_orch(tmp_path, live_client=mock_ccxt)
+    await db.connect()
+    try:
+        await orch.switch_mode(ExecutionMode.LIVE)
+        # Simulate real exchange fees/funding/PnL bringing wallet to 518.40 and uPnL -3.40
+        mock_ccxt.wallet = 518.40
+        mock_ccxt.avail = 460.00
+        mock_ccxt.unrealized = -3.40
+        orch.live_broker._balance_cache = None
+
+        bal = await orch.live_broker.get_account_balance()
+        assert bal.total_wallet_balance == Decimal("518.4")
+        assert bal.realized_pnl == Decimal("18.4")
+        assert bal.unrealized_pnl == Decimal("-3.4")
+        assert bal.available_balance == Decimal("460")
+
+        st = await orch.get_capital_status()
+        assert st["realized_pnl_usdt"] == 18.4
+        assert st["unrealized_pnl_usdt"] == -3.4
+        assert st["equity_total_usdt"] == 515.0
+        assert st["exchange_wallet_balance_usdt"] == 518.4
+        assert st["exchange_available_balance_usdt"] == 460.0
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_multi_type_income_sync_filters_trading_and_is_idempotent(tmp_path: Path) -> None:
     mock_ccxt = _MockTransferCCXT(wallet=500.0, avail=500.0)
     db, orch = _make_orch(tmp_path, live_client=mock_ccxt)
     await db.connect()
     try:
-        old_ms = int(time.time() * 1000) - 3_600_000
-        mock_ccxt.incomes.append(
-            {
-                "symbol": "",
-                "incomeType": "TRANSFER",
-                "income": "999.0",
-                "asset": "USDT",
-                "time": old_ms,
-                "info": "OLD_PRE_INIT",
-                "tranId": "tran_old_1",
-            }
-        )
         await orch.switch_mode(ExecutionMode.LIVE)
-        # Clear anchored sync watermark by simulating fresh init via endpoint helper
-        acc_reset = await orch.repo.get_capital_account(ExecutionMode.LIVE)
-        acc_reset.last_transfer_sync_ms = None
-        await orch.repo.upsert_capital_account(acc_reset, mirror_to_config=False)
+        base_ms = int(time.time() * 1000) + 5_000
 
-        init_res = await orch.init_live_principal_from_binance()
-        assert init_res["principal_usdt"] == 500.0
-
-        # Old transfer before init watermark must NOT be synced
-        s0 = await orch.sync_live_transfers(raise_on_error=True)
-        assert s0["synced"] == 0
-
-        # Add new +150 USDT, -30 USDT, and a BNB transfer (must be ignored)
-        now_ms = int(time.time() * 1000) + 1000
-        mock_ccxt.wallet = 620.0
-        mock_ccxt.avail = 620.0
+        # Realized profit of +50 on exchange before transfers arrive
+        mock_ccxt.wallet = 550.0 + 100.0 + 25.0 - 40.0 + 10.0  # 645.0
+        mock_ccxt.avail = 645.0
         mock_ccxt.incomes.extend(
             [
                 {
-                    "symbol": "",
-                    "incomeType": "TRANSFER",
-                    "income": "150.0",
+                    "incomeType": "REALIZED_PNL",
+                    "income": "60.0",
                     "asset": "USDT",
-                    "time": now_ms,
-                    "info": "MAIN_UMFUTURE",
-                    "tranId": "tran_dep_1",
+                    "time": base_ms + 10,
+                    "tranId": "pnl_1",
                 },
                 {
-                    "symbol": "",
-                    "incomeType": "TRANSFER",
-                    "income": "-30.0",
+                    "incomeType": "COMMISSION",
+                    "income": "-5.0",
                     "asset": "USDT",
-                    "time": now_ms + 500,
-                    "info": "UMFUTURE_MAIN",
-                    "tranId": "tran_wd_1",
+                    "time": base_ms + 20,
+                    "tranId": "fee_1",
                 },
                 {
-                    "symbol": "",
+                    "incomeType": "FUNDING_FEE",
+                    "income": "-5.0",
+                    "asset": "USDT",
+                    "time": base_ms + 30,
+                    "tranId": "fund_1",
+                },
+                {
+                    "incomeType": "COMMISSION_REBATE",
+                    "income": "2.0",
+                    "asset": "USDT",
+                    "time": base_ms + 40,
+                    "tranId": "reb_1",
+                },
+                {
+                    "incomeType": "INTERNAL_TRANSFER",
+                    "income": "100.0",
+                    "asset": "USDT",
+                    "time": base_ms + 100,
+                    "info": "SUB_TO_SUB",
+                    "tranId": "tr_int_1",
+                },
+                {
+                    "incomeType": "COIN_SWAP_DEPOSIT",
+                    "income": "25.0",
+                    "asset": "USDT",
+                    "time": base_ms + 200,
+                    "info": "CONVERT",
+                    "tranId": "tr_swap_in_1",
+                },
+                {
+                    "incomeType": "COIN_SWAP_WITHDRAW",
+                    "income": "-40.0",
+                    "asset": "USDT",
+                    "time": base_ms + 300,
+                    "info": "CONVERT",
+                    "tranId": "tr_swap_out_1",
+                },
+                {
+                    "incomeType": "WELCOME_BONUS",
+                    "income": "10.0",
+                    "asset": "USDT",
+                    "time": base_ms + 400,
+                    "info": "BONUS",
+                    "tranId": "tr_bonus_1",
+                },
+                {
                     "incomeType": "TRANSFER",
                     "income": "5.0",
                     "asset": "BNB",
-                    "time": now_ms + 600,
-                    "info": "MAIN_UMFUTURE",
-                    "tranId": "tran_bnb_ignored",
+                    "time": base_ms + 500,
+                    "info": "BNB_IGNORED",
+                    "tranId": "tr_bnb_1",
                 },
             ]
         )
 
         s1 = await orch.sync_live_transfers(raise_on_error=True)
-        assert s1["synced"] == 2
+        assert s1["synced"] == 4
         st = await orch.get_capital_status()
-        assert st["principal_usdt"] == 620.0
-        assert st["total_deposited_usdt"] == 150.0
-        assert st["total_withdrawn_usdt"] == 30.0
+        # Net transfer = +100 + 25 - 40 + 10 = +95; profit-first withdrawal takes 40 from +50 realized profit
+        # => principal = 635, withdrawn_profit = 40, net_contributed = 595, equity = 645
+        assert st["principal_usdt"] == 635.0
+        assert st["withdrawn_profit_usdt"] == 40.0
+        assert st["net_contributed_usdt"] == 595.0
+        assert st["realized_pnl_usdt"] == 50.0
+        assert st["equity_total_usdt"] == 645.0
+        assert st["total_deposited_usdt"] == 135.0
+        assert st["total_withdrawn_usdt"] == 40.0
+        # NAV reflects pure +10% trading return (550 / 500 = 1.1000) without transfer dilution!
+        assert abs(st["nav"] - 1.1) < 0.002
 
-        # Second sync with same tranIds must be strictly idempotent (0 duplicates)
+        # Second sync is strictly idempotent
         s2 = await orch.sync_live_transfers(raise_on_error=True)
         assert s2["synced"] == 0
         transfers, total = await orch.repo.list_capital_transfers(ExecutionMode.LIVE)
-        assert total == 2
+        assert total == 4
         assert all(t.source == TransferSource.BINANCE_SYNC for t in transfers)
-
-        # Manual LIVE deposit exceeding Binance real walletBalance (620) must be rejected
-        with pytest.raises(ValueError, match="超过币安真实合约钱包余额"):
-            await orch.record_capital_transfer(TransferType.DEPOSIT, Decimal("100"))
     finally:
         await db.close()
 
 
 @pytest.mark.asyncio
-async def test_paper_live_mode_isolation_and_paper_reset(tmp_path: Path) -> None:
-    mock_ccxt = _MockTransferCCXT(wallet=300.0, avail=300.0)
-    db, orch = _make_orch(tmp_path, live_client=mock_ccxt)
+async def test_nav_no_dilution_drawdown_scaling_simple_and_full_withdraw(tmp_path: Path) -> None:
+    db, orch = _make_orch(tmp_path)
     await db.connect()
     try:
-        # Deposit in PAPER
-        await orch.reset_paper(Decimal("1000"))
-        await orch.record_capital_transfer(TransferType.DEPOSIT, Decimal("250"), note="paper dep")
+        await orch.reset_paper(Decimal("100"))
+        await _seed_closed_pnl(orch.repo, ExecutionMode.PAPER, Decimal("20"))
+        await orch.check_and_enforce_drawdown()
 
-        # Switch to LIVE and init + deposit
-        await orch.switch_mode(ExecutionMode.LIVE)
-        await orch.init_live_principal_from_binance()
-        mock_ccxt.wallet = 350.0
-        mock_ccxt.avail = 350.0
-        await orch.record_capital_transfer(TransferType.DEPOSIT, Decimal("50"), note="live dep")
+        # Deposit +400 => equity 520, NAV stays 1.2000
+        await orch._apply_transfer_unlocked(
+            mode=ExecutionMode.PAPER,
+            transfer_type=TransferType.DEPOSIT,
+            amount_usdt=Decimal("400"),
+            source=TransferSource.BINANCE_SYNC,
+            exchange_tran_id="d1",
+        )
+        st = await orch.get_capital_status()
+        assert st["principal_usdt"] == 500.0
+        assert st["nav"] == 1.2
 
-        # Switch back to PAPER and verify PAPER principal is preserved (1250)
-        await orch.switch_mode(ExecutionMode.PAPER)
-        paper_st = await orch.get_capital_status()
-        assert paper_st["principal_usdt"] == 1250.0
+        # Drawdown -15% then deposit +200 keeps exact 15% drawdown
+        await _seed_closed_pnl(orch.repo, ExecutionMode.PAPER, Decimal("-78"))
+        await orch._apply_transfer_unlocked(
+            mode=ExecutionMode.PAPER,
+            transfer_type=TransferType.DEPOSIT,
+            amount_usdt=Decimal("200"),
+            source=TransferSource.BINANCE_SYNC,
+            exchange_tran_id="d2",
+        )
+        acc = await orch.repo.get_capital_account(ExecutionMode.PAPER)
+        dd_pct = ((acc.hwm_equity_usdt - Decimal("642")) / acc.hwm_equity_usdt) * Decimal("100")
+        assert abs(dd_pct - Decimal("15")) < Decimal("0.01")
 
-        # Reset PAPER to 500
+        # SIMPLE mode withdraws profit first
         await orch.reset_paper(Decimal("500"))
-        paper_after = await orch.get_capital_status()
-        assert paper_after["principal_usdt"] == 500.0
-        assert paper_after["total_deposited_usdt"] == 0.0
+        await orch.repo.update_config(capital_mode=CapitalMode.SIMPLE)
+        await _seed_closed_pnl(orch.repo, ExecutionMode.PAPER, Decimal("100"))
+        tr1 = await orch._apply_transfer_unlocked(
+            mode=ExecutionMode.PAPER,
+            transfer_type=TransferType.WITHDRAW,
+            amount_usdt=Decimal("80"),
+            source=TransferSource.BINANCE_SYNC,
+            exchange_tran_id="w1",
+        )
+        assert tr1.from_profit_usdt == Decimal("80")
+        assert tr1.from_principal_usdt == Decimal("0")
+        assert tr1.principal_after == Decimal("500")
 
-        # Switch back to LIVE and verify LIVE is completely untouched
-        await orch.switch_mode(ExecutionMode.LIVE)
-        live_after = await orch.get_capital_status()
-        assert live_after["principal_usdt"] == 350.0
-        assert live_after["total_deposited_usdt"] == 50.0
-        live_acc = await orch.repo.get_capital_account(ExecutionMode.LIVE)
-        assert live_acc.hwm_equity_usdt == Decimal("350")
-        assert live_acc.nav_shares == Decimal("350")
+        # 100% withdrawal to 0 followed by re-deposit does not divide by zero or lock out
+        await orch.reset_paper(Decimal("200"))
+        await orch.repo.update_config(capital_mode=CapitalMode.COMPOUND)
+        tr_all = await orch._apply_transfer_unlocked(
+            mode=ExecutionMode.PAPER,
+            transfer_type=TransferType.WITHDRAW,
+            amount_usdt=Decimal("200"),
+            source=TransferSource.BINANCE_SYNC,
+            exchange_tran_id="w_all",
+        )
+        assert tr_all.equity_after == Decimal("0")
+        tr_redep = await orch._apply_transfer_unlocked(
+            mode=ExecutionMode.PAPER,
+            transfer_type=TransferType.DEPOSIT,
+            amount_usdt=Decimal("150"),
+            source=TransferSource.BINANCE_SYNC,
+            exchange_tran_id="d_re",
+        )
+        assert tr_redep.equity_after == Decimal("150")
+        assert tr_redep.principal_after == Decimal("150")
+        st_re = await orch.get_capital_status()
+        assert st_re["nav"] == 1.0
     finally:
         await db.close()
 
 
-def test_small_principal_first_setup_resets_hwm_and_locks_after_activity(
+@pytest.mark.asyncio
+async def test_pre_breach_sync_prevents_false_circuit_breaker_and_catches_real_loss(
+    tmp_path: Path,
+) -> None:
+    mock_ccxt = _MockTransferCCXT(wallet=500.0, avail=500.0)
+    db, orch = _make_orch(tmp_path, live_client=mock_ccxt)
+    await db.connect()
+    try:
+        await orch.switch_mode(ExecutionMode.LIVE)
+        await orch.repo.update_config(engine_state=EngineState.RUNNING)
+
+        # User withdraws 300 USDT directly on Binance between 60s maintenance ticks (-60% raw drop)
+        t_wd = int(time.time() * 1000) + 5_000
+        mock_ccxt.wallet = 200.0
+        mock_ccxt.avail = 200.0
+        mock_ccxt.incomes.append(
+            {
+                "incomeType": "TRANSFER",
+                "income": "-300.0",
+                "asset": "USDT",
+                "time": t_wd,
+                "info": "UMFUTURE_MAIN",
+                "tranId": "tr_big_wd",
+            }
+        )
+        orch.live_broker._balance_cache = None
+
+        await orch.check_and_enforce_drawdown()
+        cfg1 = await orch.repo.get_config()
+        assert cfg1.engine_state == EngineState.RUNNING
+        acc1 = await orch.repo.get_capital_account(ExecutionMode.LIVE)
+        assert acc1.principal_usdt == Decimal("200")
+        assert acc1.hwm_equity_usdt == Decimal("200")
+
+        # Now simulate a genuine trading loss (-40% from 200 => 120) with NO transfer income
+        mock_ccxt.wallet = 120.0
+        mock_ccxt.avail = 120.0
+        orch.live_broker._balance_cache = None
+
+        await orch.check_and_enforce_drawdown()
+        cfg2 = await orch.repo.get_config()
+        assert cfg2.engine_state == EngineState.HALTED_CIRCUIT_BREAKER
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_handle_wakeup_syncs_live_before_decision_without_deadlock(tmp_path: Path) -> None:
+    mock_ccxt = _MockTransferCCXT(wallet=500.0, avail=500.0)
+    db, orch = _make_orch(tmp_path, live_client=mock_ccxt)
+    await db.connect()
+    try:
+        await orch.switch_mode(ExecutionMode.LIVE)
+        await orch.repo.update_config(engine_state=EngineState.RUNNING)
+
+        called_principal: list[Decimal] = []
+
+        async def _fake_decision(event: WakeupEvent) -> dict[str, Any]:
+            acc = await orch.repo.get_capital_account(ExecutionMode.LIVE)
+            called_principal.append(acc.principal_usdt)
+            return {"ok": True}
+
+        orch.trader_agent.run_decision_cycle = _fake_decision  # type: ignore[method-assign]
+
+        # User adds +200 USDT just before wakeup
+        mock_ccxt.wallet = 700.0
+        mock_ccxt.avail = 700.0
+        mock_ccxt.incomes.append(
+            {
+                "incomeType": "INTERNAL_TRANSFER",
+                "income": "200.0",
+                "asset": "USDT",
+                "time": int(time.time() * 1000) + 5_000,
+                "info": "MAIN_TO_SUB",
+                "tranId": "tr_pre_wake",
+            }
+        )
+        orch.live_broker._balance_cache = None
+
+        ev = WakeupEvent(
+            priority=0,
+            seq=1,
+            trigger_type=TriggerType.MANUAL_WAKE,
+            summary="test wakeup",
+        )
+        async with orch.scheduler.execution_lock():
+            await orch._handle_wakeup(ev)
+
+        assert called_principal == [Decimal("700")]
+    finally:
+        await db.close()
+
+
+def test_manual_transfer_endpoints_removed_and_live_principal_locked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TRADE_AGENT_DATA_DIR", str(tmp_path))
@@ -514,43 +624,32 @@ def test_small_principal_first_setup_resets_hwm_and_locks_after_activity(
     app = create_app()
     with TestClient(app) as client:
         assert client.post("/api/auth/setup", json={"password": "strongpassword"}).status_code == 200
-        # Fresh DB starts at default 1000; update to 100 before any trades/transfers
+
+        # Manual endpoints are permanently removed (404, or 405 when matched by SPA GET catch-all)
+        assert (
+            client.post("/api/capital/transfer", json={"type": "DEPOSIT", "amount_usdt": 100}).status_code
+            in (404, 405)
+        )
+        assert client.post("/api/capital/init-from-binance").status_code in (404, 405)
+
+        # PAPER mode still allows setting initial principal before activity and via reset
         r1 = client.put("/api/config", json={"initial_principal_usdt": 100})
         assert r1.status_code == 200
         assert r1.json()["initial_principal_usdt"] == 100.0
-        assert r1.json()["has_ledger_activity"] is False
 
-        # HWM must have reset to 100 (no instant circuit breaker!)
-        s1 = client.get("/api/dashboard/summary").json()
-        assert s1["hwm_usdt"] == 100.0
-        assert s1["total_drawdown_pct"] == 0.0
-        assert s1["nav"] == 1.0
+        r_reset = client.post("/api/paper/reset", json={"principal_usdt": 250})
+        assert r_reset.status_code == 200
+        assert r_reset.json()["principal_usdt"] == 250.0
 
-        # Perform a deposit via /api/capital/transfer
-        rt = client.post(
-            "/api/capital/transfer",
-            json={"type": "DEPOSIT", "amount_usdt": 50, "note": "定投加仓"},
-        )
-        assert rt.status_code == 200
-        assert rt.json()["transfer"]["principal_after"] == 150.0
-
-        # Now initial_principal_usdt is locked; changing it directly returns 400
-        r_bad = client.put("/api/config", json={"initial_principal_usdt": 200})
-        assert r_bad.status_code == 400
-
-        # Saving other config without changing initial_principal_usdt succeeds
-        r_ok = client.put("/api/config", json={"capital_mode": "SIMPLE"})
-        assert r_ok.status_code == 200
-        assert r_ok.json()["has_ledger_activity"] is True
-
-        # Check equity history includes nav and transfer marker
-        eq = client.get("/api/equity/history?range=30d").json()
-        assert len(eq["transfers"]) == 1
-        assert eq["points"][-1]["nav"] == 1.0
+        # In LIVE mode, editing initial_principal_usdt manually is rejected
+        orch = app.state.orchestrator
+        asyncio.run(orch.repo.update_config(execution_mode=ExecutionMode.LIVE))
+        r_live_bad = client.put("/api/config", json={"initial_principal_usdt": 500})
+        assert r_live_bad.status_code == 400
 
 
 @pytest.mark.asyncio
-async def test_legacy_db_migration_to_capital_tables(tmp_path: Path) -> None:
+async def test_legacy_db_migration_adds_sync_floor_ms(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy.db"
     async with aiosqlite.connect(str(db_path)) as conn:
         await conn.executescript(
@@ -574,28 +673,18 @@ async def test_legacy_db_migration_to_capital_tables(tmp_path: Path) -> None:
                 updated_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00+00:00'
             );
             INSERT INTO system_config (id) VALUES (1);
-            CREATE TABLE equity_snapshots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                mode TEXT NOT NULL,
-                timestamp TEXT NOT NULL,
-                principal_usdt REAL NOT NULL,
-                realized_pnl_usdt REAL NOT NULL,
-                unrealized_pnl_usdt REAL NOT NULL,
-                locked_profit_usdt REAL NOT NULL DEFAULT 0.0,
-                equity_total_usdt REAL NOT NULL,
-                sizing_base_usdt REAL NOT NULL,
-                used_margin_usdt REAL NOT NULL,
-                open_risk_usdt REAL NOT NULL,
-                hwm_usdt REAL NOT NULL,
-                drawdown_pct REAL NOT NULL,
-                total_fees_usdt REAL NOT NULL DEFAULT 0.0,
-                total_funding_usdt REAL NOT NULL DEFAULT 0.0
+            CREATE TABLE capital_accounts (
+                mode TEXT PRIMARY KEY,
+                principal_usdt REAL NOT NULL DEFAULT 250.0,
+                withdrawn_profit_usdt REAL NOT NULL DEFAULT 0.0,
+                nav_shares REAL NOT NULL DEFAULT 250.0,
+                hwm_equity_usdt REAL NOT NULL DEFAULT 280.0,
+                day_start_equity_usdt REAL NOT NULL DEFAULT 260.0,
+                day_start_date_utc TEXT NOT NULL DEFAULT '2026-01-01',
+                last_transfer_sync_ms INTEGER,
+                updated_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00+00:00'
             );
-            INSERT INTO equity_snapshots (
-                mode, timestamp, principal_usdt, realized_pnl_usdt, unrealized_pnl_usdt,
-                locked_profit_usdt, equity_total_usdt, sizing_base_usdt, used_margin_usdt,
-                open_risk_usdt, hwm_usdt, drawdown_pct
-            ) VALUES ('PAPER', '2026-01-01T00:00:00+00:00', 250, 0, 0, 0, 250, 250, 0, 0, 280, 10.7);
+            INSERT INTO capital_accounts (mode, last_transfer_sync_ms) VALUES ('LIVE', 1700000000000);
             """
         )
         await conn.commit()
@@ -604,14 +693,9 @@ async def test_legacy_db_migration_to_capital_tables(tmp_path: Path) -> None:
     await db.connect()
     try:
         repo = Repository(db)
-        paper_acc = await repo.get_capital_account(ExecutionMode.PAPER)
         live_acc = await repo.get_capital_account(ExecutionMode.LIVE)
-        assert paper_acc.principal_usdt == Decimal("250")
-        assert paper_acc.hwm_equity_usdt == Decimal("280")
-        assert paper_acc.nav_shares == Decimal("250")
         assert live_acc.principal_usdt == Decimal("250")
-        snaps = await repo.get_equity_history(ExecutionMode.PAPER)
-        assert len(snaps) == 1
-        assert snaps[0].nav == Decimal("1")
+        assert live_acc.last_transfer_sync_ms == 1700000000000
+        assert live_acc.sync_floor_ms is None
     finally:
         await db.close()

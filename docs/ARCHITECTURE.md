@@ -283,15 +283,16 @@ stateDiagram-v2
   - 总高点回撤 $\ge d_{\text{max}}$：执行 `emergency_close_all()` 并锁定 `HALTED_CIRCUIT_BREAKER` 等待人工解除。
   - **出入金基线等比例缩放**：划转导致 `active_equity` 从 $E_{\text{before}}$ 变为 $E_{\text{after}}$ 时，先对齐 UTC 零点再按 $\text{scale} = E_{\text{after}} / E_{\text{before}}$ 缩放 `hwm_equity_usdt` 与 `day_start_equity_usdt`，使出入金瞬间总回撤%与当日回撤%严格不变。
 
-### 6.2 出入金账本、`NAV / TWR%` 与币安自动同步
+### 6.2 币安专属账户自动同步与 `NAV / TWR%`
 
-- **双模式完全隔离**：`capital_accounts` 按 `mode`（`PAPER` / `LIVE`）主键隔离存储本金池、已提利润、基金总份额 `nav_shares`、回撤基线与币安划转同步水位 `last_transfer_sync_ms`；切换模式或重置模拟盘互不覆盖。
-- **只追加审计流水 (`capital_transfers`)**：不提供删除接口，手工填错金额通过补录反向划转冲正；`equity_snapshots.nav` 同步记录份额净值用于前端剔除出入金跳变绘图。
-- **出金顺序与安全校验**：
-  - 优先扣减可提留存盈利 $d_{\text{profit}} = \min(\Delta, \max(0, R_{\text{net}}))$，不足部分扣减本金池 $P$（`SIMPLE` 模式下只提锁定利润时本金池与 `active_equity` 不变）。
-  - 允许持仓期间提取闲置资金，但手动出金必须扣除 `持仓已用保证金 + 挂单开仓保证金 + 浮亏缓冲 + 5% 安全垫 + 1 USDT 留存余量`。
-- **实盘币安 `TRANSFER` 自动同步**：在启动对账、开启引擎及每 `60s` 维护循环中调用 `fapiPrivateGetIncome(incomeType="TRANSFER")`（仅取 `USDT`），按唯一 `(mode, exchange_tran_id)` 幂等入账；空账本支持一键「对齐币安余额」并锚定同步水位，防止回溯旧历史。
-- **首次本金修改与锁定**：某模式尚无任何持仓或划转记录时，允许在「系统配置」直接修改 `initial_principal_usdt`（同步重置 `hwm_equity_usdt`、`day_start_equity_usdt` 与 `nav_shares`，避免小本金首启误触发熔断）；一旦产生交易或划转记录后自动锁定只读，统一走「出入金 / 同步币安」入口。
+- **双模式完全隔离**：`capital_accounts` 按 `mode`（`PAPER` / `LIVE`）主键隔离存储本金池、已提利润、基金总份额 `nav_shares`、回撤基线、币安划转同步水位 `last_transfer_sync_ms` 与防回溯底线 `sync_floor_ms`；切换模式或重置模拟盘互不覆盖。
+- **交易所为资金真相源（`LIVE`）**：推荐使用币安独立子账户并把 U 本位合约钱包全部 USDT 交给 AI；系统实时读取币安 `walletBalance` 与 `unrealizedProfit` 计算真实已实现盈亏（自动包含真实手续费、资金费率、返佣等）。
+- **免手动出入金自动初始化**：切入 `LIVE`、保存币安凭证或打开总览页时，若账本为空且未锚定水位：
+  - 若合约钱包 `USDT > 0`，自动按全部余额初始化本金池、`nav_shares` 与回撤基线，并锚定 `sync_floor_ms` / `last_transfer_sync_ms`（防回溯旧流水）；
+  - 若合约钱包 `USDT == 0`，保持 `0` 等待状态，后续划入资金后自动完成初始化。
+- **全类型划转幂等同步**：在每次 AI 决策前、触发回撤熔断/冷静前、启动对账及每 `60s` 维护循环中，无 `incomeType` 过滤分页调用 `fapiPrivateGetIncome`（仅取 `USDT`），自动识别 `TRANSFER`、`INTERNAL_TRANSFER`、`COIN_SWAP_DEPOSIT/WITHDRAW`、`WELCOME_BONUS` 等全部非交易资金流水并忽略 `REALIZED_PNL`/`COMMISSION`/`FUNDING_FEE`/`COMMISSION_REBATE` 等交易流水，按 `(mode, exchange_tran_id)` 严格幂等入账并写入只追加 `capital_transfers` 审计表。
+- **批量划转精确反推与防误熔断**：批量同步多笔划转时按 `wallet_before_batch = ex_wallet - net_new` 反推划转前真实已实现盈亏，保证 `NAV / TWR%` 零稀释且 Rule 6 基线等比例缩放；触发回撤熔断/冷静前强制先同步币安流水，避免用户在币安大额提现后误触发停机。
+- **已移除手动出入金入口**：系统不再提供手动入金/出金/对齐起点按钮与接口（`POST /api/capital/transfer`、`POST /api/capital/init-from-binance` 已移除）；`LIVE` 模式下 `initial_principal_usdt` 只读锁定，`PAPER` 模拟盘在无交易前可修改初始本金，产生记录后通过「重置模拟盘」调整。
 
 ### 6.3 小本金实盘最小下单门槛参考
 
@@ -401,6 +402,7 @@ CREATE TABLE IF NOT EXISTS capital_accounts (
     day_start_equity_usdt REAL NOT NULL DEFAULT 1000.0,
     day_start_date_utc TEXT NOT NULL,
     last_transfer_sync_ms INTEGER,
+    sync_floor_ms INTEGER,
     updated_at TEXT NOT NULL
 );
 
@@ -610,22 +612,20 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 | `POST` | `/api/config/test-binance` | 一键测试币安 `MAINNET`/`DEMO` 与 CCXT 代理连通性 |
 | `POST` | `/api/config/switch-mode` | 在 `PAPER` / `LIVE` 间切换（排空在途任务，双模式资金账户互不覆盖） |
 | `POST` | `/api/paper/reset` | 模拟盘一键重置虚拟本金与账本（不影响 `LIVE`） |
-| `GET` | `/api/capital/status` | 资金概览、NAV/TWR%、最大可提金额及实盘币安实时钱包余额 |
-| `POST` | `/api/capital/transfer` | 登记手动入金/出金（含反向冲正，与 AI 决策锁互斥） |
-| `POST` | `/api/capital/sync-binance` | 立即幂等同步币安 `TRANSFER` 划转流水 |
-| `POST` | `/api/capital/init-from-binance` | 实盘空账本一键对齐币安合约钱包余额并锚定同步水位 |
-| `GET` | `/api/capital/transfers?page=1` | 分页查询资金划转流水 |
+| `GET` | `/api/capital/status` | 资金概览、NAV/TWR%、同步水位及实盘币安实时钱包/可用余额（未初始化时自动触发初始化） |
+| `POST` | `/api/capital/sync-binance` | 立即执行币安专属账户余额对齐与全类型划转幂等同步 |
+| `GET` | `/api/capital/transfers?page=1` | 分页查询资金划转审计流水 |
 | `POST` | `/api/database/reset` | 分层数据库重置（`LIVE_LEDGER` / `ALL_LEDGERS` / `FACTORY_RESET`） |
 | `WS` | `/ws/stream` | 实时推送 `decision_log`、`engine_state`、`alert`、`capital_transfer`（带 JWT 鉴权） |
 
 ### 9.3 前端技术栈与 5 个核心视图
 
 技术栈：**React 19 + Bun (`frontend/build.ts`) + 原生 CSS + Lucide Icons**，构建产物输出至 `frontend/dist/` 由 FastAPI 静态托管。
-1. **总览控制台**：状态灯与启停/暂停/手动唤醒/紧急全平按钮；本金卡片含 **`入金` / `出金` / `同步币安` / `对齐币安余额`** 弹窗；总净值卡片主展示 `TWR%` / `NAV`；纯 SVG 净值图支持切换 **`账户净值 (USDT)`**（阶梯本金虚线 + 出入金圆点）与 **`策略收益 (NAV)`**。
+1. **总览控制台**：状态灯与启停/暂停/手动唤醒/紧急全平按钮；本金卡片在 `LIVE` 模式下展示币安钱包/可用余额并提供 **`同步币安`** 按钮（免手动出入金）；总净值卡片主展示 `TWR%` / `NAV`；纯 SVG 净值图支持切换 **`账户净值 (USDT)`**（阶梯本金虚线 + 币安同步划转圆点）与 **`策略收益 (NAV)`**。
 2. **持仓与剧本**：活跃持仓、绑定的 `ActiveTradeThesis`、保护单、未成交限价单与价格闹钟。
 3. **AI 思考流**：WebSocket 实时滚动展示决策角色、状态、耗时、盘面判断、内心独白与 `APPROVED / CLAMPED / REJECTED` 审计徽章。
 4. **战绩与复盘**：胜率/盈亏比/平均 R、历史平仓明细、**资金划转流水表** 与 AI 复盘经验卡片。
-5. **系统配置**：模式切换、初始本金（产生交易/划转后自动锁定只读）、**保守 / 平衡 / 进取策略预设**与硬风控表单、主/副模型路由与 `agy` 状态探测、币安 `MAINNET / DEMO` 与专用代理配置、连通性测试、修改密码，以及底部 **「危险操作 · 数据库重置」** 卡片与二次确认弹窗。
+5. **系统配置**：模式切换、模拟盘初始本金（`LIVE` 自动同步币安只读锁定）、**保守 / 平衡 / 进取策略预设**与硬风控表单、主/副模型路由与 `agy` 状态探测、币安 `MAINNET / DEMO` 与专用代理配置、连通性测试、修改密码，以及底部 **「危险操作 · 数据库重置」** 卡片与二次确认弹窗。
 
 ---
 

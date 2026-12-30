@@ -148,7 +148,7 @@ export function EquityChart({
             strokeWidth="1.5"
           >
             <title>
-              {`${tr.type === "DEPOSIT" ? "入金" : "出金"} ${tr.amount_usdt} USDT (${tr.source === "BINANCE_SYNC" ? "币安同步" : "手动"})${tr.note ? ` · ${tr.note}` : ""}`}
+              {`${tr.type === "DEPOSIT" ? "入金" : "出金"} ${tr.amount_usdt} USDT (${tr.source === "BINANCE_SYNC" ? "币安自动同步" : "历史手动"})${tr.note ? ` · ${tr.note}` : ""}`}
             </title>
           </circle>
         ))}
