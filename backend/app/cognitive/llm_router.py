@@ -175,24 +175,39 @@ def resolve_agy_binary(configured_path: str | None = None) -> str | None:
     return None
 
 
+def _safe_exists(path_obj: Path) -> bool:
+    """Return True if path exists, treating PermissionError / OSError as absent."""
+    try:
+        return path_obj.exists()
+    except OSError:
+        return False
+
+
 def resolve_agy_home(agy_bin: str | None = None) -> str:
     """Return a valid HOME directory containing `.gemini` for headless `agy` execution."""
     env_home = os.environ.get("HOME", "").strip()
-    if env_home and env_home != "/" and (Path(env_home) / ".gemini").exists():
+    if env_home and env_home != "/" and _safe_exists(Path(env_home) / ".gemini"):
         return env_home
     if agy_bin:
         p = Path(agy_bin).resolve()
         # Handle <home>/.local/bin/agy
         if len(p.parents) >= 3 and p.parents[1].name == "bin" and p.parents[2].name == ".local":
             inferred = p.parents[3] if len(p.parents) >= 4 else p.parents[2]
-            if (inferred / ".gemini").exists():
+            if _safe_exists(inferred / ".gemini"):
                 return str(inferred)
     real_home = _real_user_home()
-    if (real_home / ".gemini").exists():
+    if _safe_exists(real_home / ".gemini"):
         return str(real_home)
-    if Path("/root/.gemini").exists():
+    if _safe_exists(Path("/root/.gemini")):
         return "/root"
     return str(real_home)
+
+
+def is_agy_auth_ready(agy_bin: str | None) -> bool:
+    """Check whether the resolved `agy` user home has `.gemini/antigravity-cli` accessible."""
+    if not agy_bin:
+        return False
+    return _safe_exists(Path(resolve_agy_home(agy_bin)) / ".gemini" / "antigravity-cli")
 
 
 _AGY_MODELS_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}

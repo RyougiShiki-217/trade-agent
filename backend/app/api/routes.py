@@ -24,9 +24,9 @@ from app.api.auth import (
 )
 from app.cognitive.llm_router import (
     AGY_DEFAULT_MODELS,
+    is_agy_auth_ready,
     list_agy_models,
     resolve_agy_binary,
-    resolve_agy_home,
 )
 from app.config import SecretBox, hash_password
 from app.domain.enums import (
@@ -554,9 +554,7 @@ def _serialize_config_masked(
     chief_agy = resolve_agy_binary(chief.base_url) if chief.is_keyless else None
     default_agy = resolve_agy_binary(None)
     resolved_agy = chief_agy or default_agy
-    agy_auth_ready = bool(
-        resolved_agy and (Path(resolve_agy_home(resolved_agy)) / ".gemini" / "antigravity-cli").exists()
-    )
+    agy_auth_ready = is_agy_auth_ready(resolved_agy)
     return {
         "engine_state": cfg.engine_state.value,
         "execution_mode": cfg.execution_mode.value,
@@ -608,9 +606,7 @@ async def agy_status(
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     resolved = resolve_agy_binary(path)
-    auth_ready = bool(
-        resolved and (Path(resolve_agy_home(resolved)) / ".gemini" / "antigravity-cli").exists()
-    )
+    auth_ready = is_agy_auth_ready(resolved)
     models = await list_agy_models(path, force_refresh=refresh) if resolved else AGY_DEFAULT_MODELS
     return {
         "detected": bool(resolved),

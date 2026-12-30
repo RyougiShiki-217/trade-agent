@@ -10,7 +10,13 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.cognitive.llm_router import LLMRouter, normalize_agy_model, resolve_agy_binary
+from app.cognitive.llm_router import (
+    LLMRouter,
+    is_agy_auth_ready,
+    normalize_agy_model,
+    resolve_agy_binary,
+    resolve_agy_home,
+)
 from app.cognitive.reflection_worker import ReflectionWorker
 from app.config import SecretBox
 from app.db.database import Database
@@ -272,9 +278,27 @@ print('{"status":"SUCCESS","structured_output":{"ok":true,"reply":"ok"}}')
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setenv("HOME", "/")
     assert resolve_agy_binary(str(fake_agy)) == str(fake_agy)
-    # Default probe should also succeed if /root/.local/bin/agy exists on this machine
-    if Path("/root/.local/bin/agy").is_file():
+    # Default probe should also succeed if /root/.local/bin/agy exists and is accessible
+    try:
+        has_root_agy = os.getuid() == 0 and Path("/root/.local/bin/agy").is_file()
+    except OSError:
+        has_root_agy = False
+    if has_root_agy:
         assert resolve_agy_binary(None) == "/root/.local/bin/agy"
+
+    # Non-root PermissionError regression check on /root/.gemini probes
+    orig_exists = Path.exists
+
+    def _deny_root_exists(self: Path) -> bool:
+        if str(self).startswith("/root/.gemini"):
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_exists(self)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "exists", _deny_root_exists)
+        m.setenv("HOME", str(tmp_path / "nonroot_home"))
+        assert resolve_agy_home(str(fake_agy))
+        assert is_agy_auth_ready(str(fake_agy)) is False
 
     app = create_app(db_path=tmp_path / "status_agy.db", data_dir=tmp_path, offline=True)
     with TestClient(app) as client:
