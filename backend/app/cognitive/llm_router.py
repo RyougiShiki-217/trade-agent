@@ -183,24 +183,119 @@ def _safe_exists(path_obj: Path) -> bool:
         return False
 
 
-def resolve_agy_home(agy_bin: str | None = None) -> str:
-    """Return a valid HOME directory containing `.gemini` for headless `agy` execution."""
-    env_home = os.environ.get("HOME", "").strip()
-    if env_home and env_home != "/" and _safe_exists(Path(env_home) / ".gemini"):
-        return env_home
-    if agy_bin:
+def _infer_home_from_agy_bin(agy_bin: str | None) -> Path | None:
+    if not agy_bin:
+        return None
+    try:
         p = Path(agy_bin).resolve()
-        # Handle <home>/.local/bin/agy
-        if len(p.parents) >= 3 and p.parents[1].name == "bin" and p.parents[2].name == ".local":
-            inferred = p.parents[3] if len(p.parents) >= 4 else p.parents[2]
-            if _safe_exists(inferred / ".gemini"):
-                return str(inferred)
-    real_home = _real_user_home()
-    if _safe_exists(real_home / ".gemini"):
-        return str(real_home)
-    if _safe_exists(Path("/root/.gemini")):
-        return "/root"
-    return str(real_home)
+    except OSError:
+        return None
+    # <home>/.local/bin/agy
+    if len(p.parents) >= 3 and p.parents[0].name == "bin" and p.parents[1].name == ".local":
+        return p.parents[2]
+    # <home>/.gemini/antigravity-cli/bin/agy
+    if (
+        len(p.parents) >= 4
+        and p.parents[0].name == "bin"
+        and p.parents[1].name == "antigravity-cli"
+        and p.parents[2].name == ".gemini"
+    ):
+        return p.parents[3]
+    # <home>/.antigravity/bin/agy
+    if len(p.parents) >= 3 and p.parents[0].name == "bin" and p.parents[1].name == ".antigravity":
+        return p.parents[2]
+    return None
+
+
+def resolve_agy_home(agy_bin: str | None = None) -> str:
+    """Return a valid HOME directory containing `.gemini/antigravity-cli` (or `.gemini`)."""
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(cand: Path | str | None) -> None:
+        if not cand:
+            return
+        raw = str(cand).strip()
+        if not raw or raw == "/":
+            return
+        if raw not in seen:
+            seen.add(raw)
+            candidates.append(Path(raw))
+
+    _add(os.environ.get("AGY_HOME", "").strip())
+    _add(os.environ.get("HOME", "").strip())
+    _add(_infer_home_from_agy_bin(agy_bin))
+    _add(_real_user_home())
+    _add(Path("/root"))
+    try:
+        home_dir = Path("/home")
+        if home_dir.is_dir():
+            for entry in sorted(home_dir.iterdir()):
+                if entry.is_dir():
+                    _add(entry)
+    except OSError:
+        pass
+
+    for cand in candidates:
+        if _safe_exists(cand / ".gemini" / "antigravity-cli"):
+            return str(cand)
+    for cand in candidates:
+        if _safe_exists(cand / ".gemini"):
+            return str(cand)
+    return str(_real_user_home())
+
+
+def build_agy_env(
+    agy_bin: str,
+    *,
+    headless: bool = True,
+    runtime_root: Path = Path("/run/user"),
+) -> dict[str, str]:
+    """Build subprocess env for `agy` including XDG & D-Bus session bus for systemd/keyring."""
+    env = os.environ.copy()
+    agy_home = resolve_agy_home(agy_bin)
+    env["HOME"] = agy_home
+    env["PATH"] = f"{Path(agy_bin).parent}{os.pathsep}{env.get('PATH', '')}"
+    if headless:
+        env["AGY_CLI_NONINTERACTIVE_HEADLESS"] = "true"
+
+    home_path = Path(agy_home)
+    env.setdefault("XDG_CONFIG_HOME", str(home_path / ".config"))
+    env.setdefault("XDG_DATA_HOME", str(home_path / ".local" / "share"))
+    env.setdefault("XDG_CACHE_HOME", str(home_path / ".cache"))
+
+    target_uid = os.getuid()
+    target_user = ""
+    try:
+        for pw in pwd.getpwall():
+            if pw.pw_dir == agy_home:
+                target_uid = pw.pw_uid
+                target_user = pw.pw_name
+                break
+        if not target_user:
+            target_user = pwd.getpwuid(target_uid).pw_name
+    except Exception:
+        pass
+    if target_user:
+        env.setdefault("USER", target_user)
+        env.setdefault("LOGNAME", target_user)
+
+    if not env.get("XDG_RUNTIME_DIR", "").strip():
+        cand_rt = runtime_root / str(target_uid)
+        try:
+            if _safe_exists(cand_rt) and os.access(cand_rt, os.R_OK | os.X_OK):
+                env["XDG_RUNTIME_DIR"] = str(cand_rt)
+        except OSError:
+            pass
+
+    if not env.get("DBUS_SESSION_BUS_ADDRESS", "").strip():
+        rt_dir = env.get("XDG_RUNTIME_DIR", "").strip()
+        if rt_dir:
+            bus_sock = Path(rt_dir) / "bus"
+            if _safe_exists(bus_sock):
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_sock}"
+
+    return env
 
 
 def is_agy_auth_ready(agy_bin: str | None) -> bool:
@@ -226,9 +321,7 @@ async def list_agy_models(
         ts, cached = _AGY_MODELS_CACHE[agy_bin]
         if time.monotonic() - ts < _AGY_MODELS_CACHE_TTL_SEC:
             return list(cached)
-    env = os.environ.copy()
-    env["HOME"] = resolve_agy_home(agy_bin)
-    env["PATH"] = f"{Path(agy_bin).parent}{os.pathsep}{env.get('PATH', '')}"
+    env = build_agy_env(agy_bin, headless=False)
     try:
         proc = await asyncio.create_subprocess_exec(
             agy_bin,
@@ -541,10 +634,7 @@ class LLMRouter:
         )
         combined_stdin = b""
 
-        env = os.environ.copy()
-        env["AGY_CLI_NONINTERACTIVE_HEADLESS"] = "true"
-        env["HOME"] = resolve_agy_home(agy_bin)
-        env["PATH"] = f"{Path(agy_bin).parent}{os.pathsep}{env.get('PATH', '')}"
+        env = build_agy_env(agy_bin, headless=True)
         timeout = max(timeout_sec if timeout_sec is not None else self.timeout_sec, 120.0)
         model_arg = normalize_agy_model(slot.model)
         use_model = bool(model_arg)

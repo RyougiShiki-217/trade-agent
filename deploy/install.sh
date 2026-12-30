@@ -121,18 +121,39 @@ if [[ "$should_systemd" -eq 1 ]]; then
     echo "警告: 未找到 systemd 模板 $TEMPLATE，回退为 start.sh 守护启动" >&2
     "$INSTALL_DIR/start.sh"
   else
-    RUN_USER="${TRADE_AGENT_USER:-$(id -un)}"
-    RUN_HOME="${HOME:-/root}"
+    if [[ -n "${TRADE_AGENT_USER:-}" ]]; then
+      RUN_USER="$TRADE_AGENT_USER"
+    elif [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+      RUN_USER="$SUDO_USER"
+    else
+      RUN_USER="$(id -un)"
+    fi
+    RUN_UID="$(id -u "$RUN_USER" 2>/dev/null || echo 0)"
+    RUN_HOME="$(getent passwd "$RUN_USER" 2>/dev/null | cut -d: -f6 || true)"
+    if [[ -z "$RUN_HOME" ]]; then
+      if [[ "$RUN_USER" == "root" ]]; then
+        RUN_HOME="/root"
+      else
+        RUN_HOME="/home/${RUN_USER}"
+      fi
+    fi
+    if [[ "$(id -u)" -eq 0 && "$RUN_USER" != "root" ]]; then
+      chown -R "${RUN_USER}:${RUN_USER}" "$INSTALL_DIR" 2>/dev/null || chown -R "$RUN_USER" "$INSTALL_DIR"
+    fi
+    if command -v loginctl >/dev/null 2>&1; then
+      loginctl enable-linger "$RUN_USER" >/dev/null 2>&1 || true
+    fi
     UNIT_FILE="/etc/systemd/system/trade-agent.service"
     sed \
       -e "s|__INSTALL_DIR__|${INSTALL_DIR}|g" \
       -e "s|__PYTHON_BIN__|${PYTHON_BIN}|g" \
       -e "s|__RUN_USER__|${RUN_USER}|g" \
+      -e "s|__RUN_UID__|${RUN_UID}|g" \
       -e "s|__RUN_HOME__|${RUN_HOME}|g" \
       "$TEMPLATE" > "$UNIT_FILE"
     systemctl daemon-reload
     systemctl enable --now trade-agent.service
-    echo "已安装并启动 systemd 服务: trade-agent.service"
+    echo "已安装并启动 systemd 服务: trade-agent.service (User=${RUN_USER}, UID=${RUN_UID})"
   fi
 else
   "$INSTALL_DIR/start.sh"
