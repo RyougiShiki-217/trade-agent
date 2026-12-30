@@ -1,59 +1,51 @@
-# 加密货币 AI 自主合约交易系统 —— 详细需求与系统架构设计文档
+# trade-agent —— 加密货币 AI 自主合约交易系统架构设计文档
 
-> **文档版本**：v1.0  
-> **状态**：待审阅（审阅通过后启动分阶段代码实施）  
-> **目标环境**：单机私有部署（`2 vCPU / 4GB RAM` Linux 云服务器）  
-> **首发交易所**：Binance U 本位永续合约（USDT-M Perpetual Futures）
-
----
-
-## 1. 项目愿景与已确认需求基线
-
-本系统旨在构建一个**像真实职业交易员一样独立思考、按计划执行、懂风险控制与复盘迭代**的加密货币合约 AI 交易软件。用户仅需指派本金额度，后续的市场感知、开平仓决策、杠杆设定、限价埋伏、分批止盈、推保本损与复盘全部由 AI 全自动完成，无需人工逐笔确认；同时在底层通过不可绕过的确定性代码风控网关兜底，防止大模型偶发幻觉导致灾难性爆仓。
-
-| 维度 | 已确认决策 | 架构影响与设计原则 |
-| :--- | :--- | :--- |
-| **产品定位** | 个人自用私有部署，单用户 / 单资金池 | 无多租户与计费负担，聚焦交易质量、可靠性与观测透明度 |
-| **目标服务器** | `2 vCPU / 4GB RAM` Linux 云服务器（无需升级） | 单进程 Python 异步单体 + SQLite (WAL) + 静态前端托管，常驻内存控制在 `200~350 MB` |
-| **目标交易所** | 首发 **Binance U 本位永续合约** | 抽象统一 `IBroker` 接口层，未来可扩展 OKX / Hyperliquid |
-| **模拟与实盘模式** | **真实实时盘面本地模拟撮合 (`PaperBroker`)** + **一键切换币安实盘 (`BinanceLiveBroker`)** | 接入币安主网真实行情与盘口，规避官方 Testnet 假流动性与异常插针失真 |
-| **本金配额与收益规则** | 独立本金配额制，支持 **自动复利 (`COMPOUND`)** / **单利锁利 (`SIMPLE`)** 切换 | 严格限定在 `initial_principal_usdt` 配额内运作，绝不动用币安账户其余未授权余额 |
-| **选币策略** | 固定主流币白名单（默认 `BTCUSDT`、`ETHUSDT`、`SOLUSDT`，后台可配） | 高流动性、低滑点、精准盯盘，避免中小市值山寨币插针 |
-| **交易周期** | 日内波段与中短线趋势结合（`4H / 1H` 定大势与结构，`15m / 5m` 找入场） | 持仓几十分钟至数天，减少高频市价手续费磨损 |
-| **操盘手法与仓位模式** | 专业成熟交易员手法：市价单、限价挂单埋伏与撤改、分批止盈、推保本损 / 移动止损、自设价格唤醒闹钟；强制 **逐仓 (`ISOLATED`) + 单向持仓 (`One-Way Mode`)** | 杜绝多空锁仓内耗与连环爆仓；严禁浮亏死扛逆势加仓（反马丁格尔） |
-| **感知信息源** | 币安原生多周期 K 线量价与技术指标 + 合约衍生品数据（资金费率 / OI / 大户多空比 / CVD / 盘口失衡）+ 异步宏观日历与突发快讯避险 | 盘面博弈为主，宏观黑天鹅防御为辅；外部情报源 fail-open 设计 |
-| **认知与大模型架构** | **单一主操盘手 (`Chief Trader`) + 异步轻量辅助 (`Helper`)** | 主脑维护连贯交易剧本（决策耗时 `5~10s`）；辅助脑异步压缩快讯与生成平仓复盘；统一 LLM 路由支持 Claude / OpenAI / Gemini / DeepSeek / OpenRouter 并统计 Token 成本 |
-| **硬风控网关** | 职业级可配置确定性代码风控保险丝（零人工审批，但代码硬拦截越界指令） | 强制挂交易所端真实止损、以损定量、组合总敞口控制、杠杆上限、禁止放大止损、单日冷却与总回撤熔断停机 |
-| **交互界面** | 轻量级 Web 数据管理后台（带密码登录保护） | 提供本金/风控/模型配置、一键启停与紧急全平（Kill Switch）、净值盈亏看板、持仓挂单与活跃剧本、AI 思考与风控审计日志流；不做重型 K 线标图 |
+> **文档版本**：v2.0（与当前代码实现对齐）  
+> **运行形态**：单进程 Python `asyncio` + `FastAPI` + `SQLite (WAL)` + 静态 `React 19` SPA  
+> **支持平台**：Linux (`x86_64` / `ARM64`)、macOS、Windows（推荐 WSL2 Ubuntu）  
+> **目标交易所**：Binance U 本位永续合约（USDT-M Perpetual Futures，`MAINNET` / 官方统一模拟交易 `DEMO`）
 
 ---
 
-## 2. 总体系统架构与 2核4G 资源规划
+## 1. 系统定位与核心设计约束
+
+`trade-agent` 是一套个人自用私有部署的加密货币 AI 自主合约交易系统。用户只需指派本金、选择策略风格与风控阈值，后续的市场感知、多空双向决策、杠杆设定、限价埋伏、分批止盈、推保本损与平仓复盘均由 AI 全自动完成；底层由**确定性代码硬风控网关**兜底，任何大模型输出均不可绕过风控约束。
+
+| 维度 | 架构约束与设计基线 |
+| :--- | :--- |
+| **执行与资金模式** | 单用户私有部署，支持 **`PAPER`**（基于币安主网实时盘口与标记价格本地撮合）与 **`LIVE`**（经轻量化单模块 CCXT 连接币安 `MAINNET` 或官方统一模拟交易 `DEMO`）无缝切换，双模式账本与经验库严格隔离 |
+| **仓位与交易方向** | 强制 **逐仓 (`ISOLATED`) + 单向持仓 (`One-Way Mode`)**；支持多空双向对称交易（同一币种禁止锁仓，不同币种可一多一空），严禁浮亏逆势加仓 |
+| **选币与交易周期** | 默认主流币白名单 `BTCUSDT`、`ETHUSDT`、`SOLUSDT`（后台可配）；`4H / 1H` 定大势与结构，`15m / 5m` 寻找回踩、突破回测与量价/CVD 共振 |
+| **认知与记忆架构** | **单一主操盘手 (`CHIEF_TRADER`) + 异步辅助脑 (`HELPER_NEWS` / `HELPER_REFLECTION`)**；三层记忆（活跃剧本 / 价格闹钟 / 平仓复盘经验）+ 五级优先级调度队列与 `Single-Flight` 并发锁 |
+| **风控与账本** | Rule 0 ~ Rule 6 确定性硬风控；全链路 `Decimal` 金融运算；双模式独立 `capital_accounts`、只追加 `capital_transfers` 流水、基金份额净值法（`NAV / TWR%`）与实盘币安 `TRANSFER` 幂等自动同步 |
+| **资源与部署原则** | 单进程 `--workers 1` 零重型中间件（不依赖 PostgreSQL / Redis / Celery / Node SSR），常驻内存目标 `< 300 MB`，可灵活运行于低配 VPS、中配云主机或本地工作站 |
+
+---
+
+## 2. 总体系统架构与跨平台资源特征
 
 ### 2.1 六层模块化单体架构
 
-系统在单个 Python `asyncio` 进程内运行 6 个高内聚、低耦合的子系统，通过内存事件队列与 `SQLite (WAL)` 持久化协同工作，省去独立数据库容器、Redis、Celery 与 Node 运行时开销。
-
 ```mermaid
 flowchart TD
-    subgraph EXT["外部服务层"]
+    subgraph EXT["外部服务与本地运行器"]
         BN_WS["Binance USDT-M WebSocket\n(kline / markPrice / bookTicker / aggTrade)"]
-        BN_REST["Binance USDT-M REST API\n(OI / Funding / 多空比 / 交易执行)"]
-        NEWS["外部情报源\n(宏观日历 / 快讯 RSS / F&G 指数)"]
-        LLM["云端多模型 API\n(Claude / OpenAI / Gemini / DeepSeek / OpenRouter)"]
+        BN_REST["Binance USDT-M REST (CCXT)\n(MAINNET / DEMO / OI / Funding / Transfer)"]
+        NEWS["外部情报源\n(7 个 RSS/Atom 源 / F&G 指数)"]
+        LLM["LLM 路由后端\n(OpenAI 兼容 / Anthropic / Gemini / 本地 agy_cli)"]
     end
 
-    subgraph CORE["trade-agent 单进程异步内核 (FastAPI + Asyncio)"]
-        PER["1. 感知与情报层\n(WS Hub / Derivatives Poller /\n特征压缩 / 异步快讯摘要)"]
-        SCH["2. 唤醒调度与事件总线\n(优先级队列 / 防抖冷却 / Single-Flight 锁)"]
-        COG["3. 认知大脑与三层记忆层\n(Chief Trader / Helper / LLM Router /\n剧本 / 价格闹钟 / 复盘经验)"]
-        RSK["4. 确定性硬风控网关\n(本金配额 / 以损定量 / 杠杆与敞口 /\n反马丁 / 双重回撤熔断)"]
-        EXE["5. 双模式执行与对账层\n(IBroker -> PaperBroker | BinanceLiveBroker /\n原子止损 Bracket / 60s 状态对账)"]
-        DB[("SQLite (WAL 模式)\n单文件持久化")]
-        WEB["6. FastAPI REST / WebSocket\n+ 静态编译 React 管理后台"]
+    subgraph CORE["trade-agent 单进程异步内核 (FastAPI + asyncio, workers=1)"]
+        PER["1. 感知与情报层\n(MarketDataCache / DerivativesPoller /\nNumPy 指标 / ContextBuilder / NewsMacroWorker)"]
+        SCH["2. 唤醒调度与事件总线\n(P0..P4 优先队列 / 防抖冷却 / Single-Flight 锁)"]
+        COG["3. 认知大脑与三层记忆层\n(TraderAgent / ReflectionWorker / LLMRouter /\n剧本 / 价格闹钟 / 复盘经验)"]
+        RSK["4. 确定性硬风控网关\n(Rule 0~6 / 以损定量 / 反马丁 /\nNAV 与出入金等比例回撤缩放)"]
+        EXE["5. 双模式执行与对账层\n(IBroker -> PaperBroker | BinanceLiveBroker /\n原子 Bracket / 60s 对账与划转同步)"]
+        DB[("SQLite (WAL 模式, 10 表)\n单文件持久化")]
+        WEB["6. FastAPI REST / WebSocket\n+ 静态编译 React 19 SPA"]
     end
 
-    USER["用户浏览器\n(密码认证 / 看板 / 配置 / Kill Switch)"]
+    USER["用户浏览器\n(Argon2 + JWT / 看板 / 出入金 / Reset / Kill Switch)"]
 
     BN_WS --> PER
     BN_REST --> PER
@@ -64,176 +56,171 @@ flowchart TD
     COG <--> LLM
     COG <--> DB
     COG -->|"结构化 JSON 动作"| RSK
-    RSK -->|"拦截日志"| DB
-    RSK -->|"风控放行指令"| EXE
+    RSK -->|"审计日志"| DB
+    RSK -->|"放行/钳制指令"| EXE
     EXE <--> BN_REST
     EXE -->|"成交 / 平仓事件"| SCH
     EXE <--> DB
     WEB <--> DB
-    WEB -->|"启停 / 参数热更新 / 紧急全平"| EXE
+    WEB -->|"启停 / 热更新 / 划转 / 重置 / 全平"| EXE
     USER <-->|"HTTPS / WSS"| WEB
 ```
 
-### 2.2 2核4G 服务器资源预算
+### 2.2 资源占用画像与多档配置适配
 
-| 组件 | 预计常驻内存 (RSS) | CPU 占用特征 | 优化措施 |
+系统启动实测 RSS 约 **`147 MB`**（依赖单模块按需导入 `ccxt.async_support.binanceusdm`），运行期稳态目标 **`< 300 MB`**：
+- K 线窗口严格有界（每周期 `deque(maxlen=300)`）；`aggTrade` 仅在内存中按 `5m / 15m` 桶聚合 CVD，禁止逐笔落盘。
+- SQLite 配置 `cache_size = -16000`（16 MB）、`synchronous = NORMAL`；`ai_decision_logs` 与 `equity_snapshots` 每日自动清理 `90` 天前明细。
+- 真正决定主机内存上限的是**大模型调用方式**：纯 HTTPS API 调用几乎零额外开销；本机运行无头 **`agy_cli`** 子进程时需为瞬时峰值预留额外内存。
+
+| 硬件档位 | 推荐规格 | 适用场景 |
+| :--- | :--- | :--- |
+| **轻量入门** | `1 vCPU / 2 GB RAM` + `2 GB Swap` + `20 GB SSD` | 仅使用外部 LLM API Key，白名单 `2~3` 个主流币 |
+| **通用甜点** | `2 vCPU / 4 GB RAM` + `1~2 GB Swap` + `40 GB NVMe` | 推荐默认配置：轻松承载本机 `agy_cli` 子进程、反向代理与 7×24h 运行 |
+| **宽松扩展** | `4 vCPU / 8 GB RAM+` + `60 GB+ NVMe` | 扩展至 `8~10+` 个白名单币种、高频检索/复盘，或同机合部署其他个人服务 |
+
+**带宽与流量参考**（默认 3 币种 `BTC/ETH/SOL`）：
+- **端口带宽**：平均仅 `30~150 KB/s`（极端波动脉冲 `< 1~2 MB/s`），`10~30 Mbps` 已足够，常规 `50~100 Mbps+` 极度充裕。
+- **月度流量**：默认 3 币种约 **`100~300 GB / 月`**（建议 `>= 500 GB / 月` 流量包；扩到 `8~10` 个币种建议 `>= 1~2 TB / 月`）。
+
+### 2.3 跨平台兼容性说明
+
+| 平台 | 支持级别 | 运行与守护方式 | 注意事项 |
 | :--- | :--- | :--- | :--- |
-| Linux 系统与基础守护进程 | `~350 MB` | `< 5%` | 默认关闭多余服务，开启 `chrony` 时间同步 |
-| Python 3.11+ / FastAPI / Uvicorn (1 worker) | `~90 MB` | `< 3%` | 单 worker 异步事件循环，避免多进程重复建立 WS 与内存状态 |
-| 行情缓存与指标计算 (`collections.deque` + NumPy/Pandas 轻量计算) | `~60 MB` | `< 5%` | 每个周期仅保留最近 `300` 根 K 线滚动窗口，按需在 K 线收线时增量重算指标 |
-| SQLite (WAL) 内存页缓存与连接池 | `~40 MB` | `< 2%` | 配置 `cache_size = -16000` (16MB)、`synchronous = NORMAL` |
-| 异步情报抓取 / LLM HTTP 客户端 / 静态文件服务 | `~50 MB` | 脉冲低占用 | React 生产包构建为纯静态资源由 FastAPI 托管，零 Node 进程常驻 |
-| **应用合计** | **`~240 MB` (峰值 `~350 MB`)** | **日常 `< 10%`** | 剩余 `> 3 GB` 内存作为 OS 页缓存与安全余量 |
+| **Linux (`x86_64` / `ARM64`)** | 生产首选 | `deploy/install.sh` + `systemd`（或 `./start.sh` / `./stop.sh`） | 完整支持 GitHub Release 免构建包、非 root 运行（`PermissionError` 安全探测） |
+| **macOS (Apple Silicon / Intel)** | 原生支持 | `./start.sh` / `./stop.sh`（或自配 `launchd`） | 支持本地 `agy_cli`、Bun 构建与 `fcntl.flock`；不使用 `systemd` |
+| **Windows** | 经 WSL2 支持 | 在 **WSL2 (Ubuntu)** 内按 Linux 方式运行 | 主进程依赖 POSIX `fcntl.flock` 单实例锁，`start.sh`/`stop.sh` 为 Bash 脚本 |
 
-> **关键约束**：`uvicorn` 必须以 `--workers 1` 运行，以确保内存中的 `Single-Flight` 互斥锁、WS 行情缓存、唤醒调度器与 `PaperBroker` 撮合状态全局唯一。
+> **单 Worker 铁律**：严禁将 `uvicorn` 配置为多 worker（必须 `--workers 1`），因为 `WakeupScheduler` 的 `Single-Flight` 锁、`MarketDataCache`、`PaperBroker` 挂单元数据与 `WebSocketHub` 均为进程内单例。
 
 ---
 
-## 3. 感知与情报子系统设计
+## 3. 感知与情报子系统
 
 ### 3.1 行情与衍生品数据订阅
 
-仅订阅白名单内币种（默认 `btcusdt`, `ethusdt`, `solusdt`），极大降低带宽与解析开销：
+仅订阅白名单币种（默认 `BTCUSDT`、`ETHUSDT`、`SOLUSDT`）：
 
-#### WebSocket 实时流（Binance 主网 `wss://fstream.binance.com/stream`）
-- `<symbol>@kline_5m`、`@kline_15m`、`@kline_1h`、`@kline_4h`：驱动多周期 K 线滑动窗口与收线唤醒。
-- `<symbol>@markPrice@1s`：标记价格与实时资金费率，驱动 `PaperBroker` 强平/止损触发及浮盈浮亏精确估值。
-- `<symbol>@bookTicker`：买一/卖一最优盘口报价（Best Bid / Best Ask）及挂单量，用于计算价差、盘口失衡度（Orderbook Imbalance）与 `PaperBroker` 撮合滑点。
-- `<symbol>@aggTrade`：逐笔成交聚合流，仅在内存中按 `5m / 15m` 桶实时累加 **主动买入成交额（Taker Buy）** 与 **主动卖出成交额（Taker Sell）**，计算 **CVD（累计成交量差）** 与大单冲击净值，不落盘原始逐笔数据以保护磁盘与内存。
+- **WebSocket 实时流**（`wss://fstream.binance.com/stream`，`binance_ws.py`）：
+  - `<symbol>@kline_5m` / `_15m` / `_1h` / `_4h`：驱动多周期滑动窗口与收线事件。
+  - `<symbol>@markPrice@1s`：实时标记价与资金费率，驱动 `PaperBroker` 触发、价格闹钟与 Rule 6 回撤检查。
+  - `<symbol>@bookTicker`：买一/卖一最优盘口与挂单量，用于价差、盘口失衡与模拟滑点计算。
+  - `<symbol>@aggTrade`：内存聚合主动买卖额计算 `CVD`，不落盘原始逐笔。
+- **REST 衍生品定时轮询**（每 `5m`，`derivatives_poller.py`，通过单模块 CCXT `binanceusdm`）：
+  - 资金费率与预测下次费率、未平仓量 `OI`（`15m / 1h / 4h` 变化率）、大户持仓多空比。
+  - 唤醒主脑前按需拉取前 `20` 档订单簿深度计算买卖失衡率。
+- **断线重连与数据新鲜度守卫**：
+  - WS 断连指数退避重连（`1s -> 30s`），重连与启动时均通过 CCXT REST 回补缺失 K 线。
+  - 数据断流超过 `60s`（`market_data_stale = True`）时，硬风控网关禁止开新仓（不影响交易所端已有止损单）。
 
-#### REST 衍生品定时轮询（每 `5m` 错峰请求，严格遵守权重限速）
-- `GET /fapi/v1/fundingRate`：近期资金费率与预测下次费率。
-- `GET /futures/data/openInterestHist`（`period=15m`, `limit=16`）：合约未平仓量（OI）绝对值与 `15m / 1h / 4h` 变化率。
-- `GET /futures/data/topLongShortPositionRatio`（`period=15m`, `limit=8`）：大户持仓多空比（人数比与持仓量比）。
-- `GET /fapi/v1/depth`（`limit=20`，按需在 AI 唤醒前拉取）：计算买卖盘口前 20 档深度失衡率（`bid_vol / ask_vol`）与显著挂单墙价格。
+### 3.2 多周期上下文压缩协议（`ContextBuilder`）
 
-#### 断线重连与数据补全
-- WS 连续 `15s` 无心跳或断开时触发指数退避重连（`1s -> 2s -> 4s ... -> 30s`）。
-- 重连成功后立即通过 REST `GET /fapi/v1/klines` 补齐缺失 K 线窗口，标记 `market_data_stale = False` 后才允许 AI 新开仓。如果数据断流超过 `60s`，风控网关禁止新开仓（但不影响交易所端已挂载的止损单）。
+每次唤醒将所有白名单币种压缩为统一组合快照（目标 **`< 3,500 Tokens`**），支持横向强弱共振比较：
+- **纯 NumPy 技术指标**（`indicators.py`）：`EMA(20/50/200)`、`ATR(14)`、`RSI(14)`、`MACD(12,26,9)`、布林带宽度百分位、日内 `VWAP` 偏离度、基于近期 K 线的 `Swing High/Low` 结构位、Volume Profile（`POC / VAH / VAL`）。
+- **衍生品与资金博弈**：资金费率、`OI` 多周期变化、大户多空比变化、`15m / 1h` CVD 背离提示、前 20 档盘口深度失衡。
+- **精简 OHLCV 序列**：按 `tickSize` 格式化，仅保留近期 `15m` / `1H` 窗口以控制 Token 体积。
+- **横向相对强弱 (`relative_strength`)**：`1H / 4H / 24H` 涨跌幅及相对强弱对比。
 
-### 3.2 多周期上下文压缩协议（Unified Portfolio Snapshot）
+### 3.3 异步宏观与快讯避险管线（`NewsMacroWorker`）
 
-系统绝不单独针对某一个币种孤立调用 LLM，而是在每次唤醒时将**所有白名单币种**压缩成一份约 **`1,500 ~ 2,500 Tokens`** 的统一组合快照，使 AI 能够横向比较 `BTC / ETH / SOL` 的强弱共振（例如大饼关键位滞涨时不做多弱势山寨/主流币）。
+完全异步后台运行并严格遵循 **Fail-Open**（外部源超时/失败不阻塞交易）：
 
-每个币种压缩包含以下结构化特征：
-1. **市场状态摘要（按 `4H`、`1H`、`15m`、`5m` 分层）**：
-   - `EMA20 / EMA50 / EMA200` 数值、斜率及相对位置（判断多空排列/趋势加速/均值回归）。
-   - `ATR(14)` 绝对值与百分比（衡量当前波动率与止损合理宽度）。
-   - `RSI(14)`、`MACD(12,26,9)` 柱状体斜率、布林带宽度百分位（挤压/扩张状态）。
-   - 日内 `VWAP` 锚定偏离度。
-   - 基于最近 `120` 根 K 线自动提取的 **关键结构位**：`Swing Highs / Swing Lows` 支撑阻力簇、`Volume Profile` 的 `POC`（控制点）/ `VAH`（价值区高点）/ `VAL`（价值区低点）。
-2. **衍生品与资金博弈特征**：
-   - 当前资金费率（及年化）、最近 `15m / 1h / 4h` OI 变化百分比（区分“增仓上涨”真突破与“减仓上涨”空头回补）。
-   - 大户多空持仓比变化。
-   - `15m / 1h` 主动买卖量差（CVD）与价格的**背离提示**（例如价格创新高但 CVD 下降）。
-   - 前 20 档盘口深度失衡比率。
-3. **近期量价序列**：仅附带 **`15m` 最近 24 根（6小时）** 与 **`1H` 最近 12 根** 的精简紧凑 OHLCV 数组（小数位按交易对 `tickSize` 截断，避免无意义 Token 浪费）。
-4. **横向相对强弱（Relative Strength）**：输出各白名单币种 `1H / 4H / 24H` 涨跌幅与相对 `BTC` 汇率（如 `ETH/BTC`、`SOL/BTC`）的短线动量。
-
-### 3.3 异步宏观与快讯避险管线
-
-外部情报由独立后台协程低频运行（绝不阻塞主交易循环，采用 **Fail-Open** 策略：若外部源超时、429 或解析失败，仅记录日志并维持上一次状态或降级为 `UNKNOWN`，不影响盘面交易）：
-- **数据源（零成本公开源）**：
-  - 高影响宏观财经日历 JSON/RSS（如美国 CPI、PPI、非农 NFP、FOMC 利率决议、鲍威尔讲话）。
-  - 加密货币突发快讯 RSS（如主流行业媒体与交易所公告源）。
-  - 恐惧与贪婪指数（Fear & Greed Index，每日刷新）。
-- **处理流程**：URL/标题哈希去重 -> 关键字初筛（`BTC`, `ETH`, `SOL`, `Binance`, `SEC`, `ETF`, `hack`, `depeg`, `CPI`, `FOMC`, `war`, `tariff` 等）-> 调用轻量 **Helper 模型** 输出严格 JSON 摘要：
-  - `hazard_level`: `NORMAL` | `UPCOMING_HIGH_IMPACT_EVENT` | `BLACK_SWAN_ALERT`
-  - `summary`: 1~2 句精炼中文结论
-  - `next_high_impact_event`: 事件名称、UTC 时间、距离分钟数（若 `< 60m` 则提示 AI 谨慎开高杠杆新仓或收紧保护损）
-  - `confidence`: `0.0 ~ 1.0`
-- 若 `hazard_level == BLACK_SWAN_ALERT` 且 `confidence >= 0.75`，立即向唤醒调度器投递 `MACRO_BLACK_SWAN` 高优事件。
+- **信息源**：
+  - 恐惧与贪婪指数（Fear & Greed Index）。
+  - 7 个 RSS / Atom 源：`CoinDesk`、`Cointelegraph`、`TheBlock`、`Decrypt`、`Google News BreakingWire`、`Federal Reserve`（`[Fed]`）、`SEC`（`[SEC]`），自动过滤超过 **`6` 小时**的陈旧新闻并按标题哈希去重。
+- **分级降频与停机免打扰**：
+  - **轮询周期 `300s`（5 分钟）**，常规巡检周期 **`1800s`（30 分钟）**。
+  - **紧急快讯即时唤醒**：命中 `[Fed]` / `[SEC]` 前缀或词边界正则 `URGENT_PATTERN`（`hack` / `exploit` / `depeg` / `bankrupt` / `outage` / `halted` / `crash` / `liquidation` / `fomc` / `cpi` / `ppi` / `nfp` / `powell` / `fed` / `sec` / `tariff` / `war` / `sanction` / `rate cut/hike` / `interest rate` / `recession` / `executive order` / `emergency`）时，在 `5m` 内立即唤醒 `HELPER_NEWS` 并合并带出当前缓冲标题。
+  - **常规资讯缓冲**：仅含 `btc` / `eth` / `sol` 等常规词的资讯暂存至 `_pending_headlines`（去重，最多 15 条），等待 `30m` 常规周期合并总结，大幅减少低价值调用。
+  - **停机跳过**：当引擎处于 `STOPPED` 或 `HALTED_CIRCUIT_BREAKER` 时，直接跳过 RSS 抓取与副脑 LLM 调用。
+- **只读联网情报与防价格污染**：`HELPER_NEWS` 是唯一允许启用只读 Web Search（`enable_web_search=True`）的角色；严格禁止引用网页中的陈旧币价或技术点位（实时价格仅以币安 WebSocket 为准），输出纯英文结构化 `NewsHazardOutput`（`NORMAL` / `UPCOMING_HIGH_IMPACT_EVENT` / `BLACK_SWAN_ALERT`）。若判定 `BLACK_SWAN_ALERT` 且 `confidence >= 0.75` 且当前有持仓，立即投递 `P1 MACRO_BLACK_SWAN`。
 
 ---
 
-## 4. 事件驱动唤醒机制与生命周期状态机
+## 4. 生命周期状态机、唤醒调度与进程可靠性
 
 ### 4.1 引擎生命周期状态机
 
 ```mermaid
 stateDiagram-v2
     [*] --> STOPPED
-    STOPPED --> RECONCILING: 用户点击启动
-    RECONCILING --> RUNNING: 交易所与本地账本对账一致
-    RECONCILING --> PAUSED_NO_NEW_ENTRIES: 发现异常/数据缺失/人工挂起
-    RUNNING --> PAUSED_NO_NEW_ENTRIES: 用户暂停开新仓 (保留现有仓位管理与止损)
-    PAUSED_NO_NEW_ENTRIES --> RUNNING: 用户恢复运行
-    RUNNING --> COOLDOWN_DAILY_LOSS: 单日回撤 >= d_daily (默认 6%)
-    COOLDOWN_DAILY_LOSS --> RUNNING: 冷却时长到期 (默认 12h) 且无异常
-    RUNNING --> HALTED_CIRCUIT_BREAKER: 总高点回撤 >= d_max (默认 25%)
-    PAUSED_NO_NEW_ENTRIES --> HALTED_CIRCUIT_BREAKER: 总高点回撤 >= d_max
-    RUNNING --> STOPPED: 用户点击停止 / 紧急全平 (Kill Switch)
-    PAUSED_NO_NEW_ENTRIES --> STOPPED: 用户点击停止 / 紧急全平
-    COOLDOWN_DAILY_LOSS --> STOPPED: 用户点击停止 / 紧急全平
-    HALTED_CIRCUIT_BREAKER --> RECONCILING: 用户手动确认风险并重置熔断
+    STOPPED --> RECONCILING: 启动引擎
+    RECONCILING --> RUNNING: 初始化与双向对账成功
+    RECONCILING --> PAUSED_NO_NEW_ENTRIES: 初始化或对账异常降级
+    RUNNING --> PAUSED_NO_NEW_ENTRIES: 暂停开新仓
+    PAUSED_NO_NEW_ENTRIES --> RUNNING: 恢复运行
+    RUNNING --> COOLDOWN_DAILY_LOSS: 单日回撤 >= daily_dd_pct
+    COOLDOWN_DAILY_LOSS --> RUNNING: 冷却时长到期 (UTC 校验)
+    RUNNING --> HALTED_CIRCUIT_BREAKER: 总高点回撤 >= max_dd_pct
+    PAUSED_NO_NEW_ENTRIES --> HALTED_CIRCUIT_BREAKER: 总高点回撤 >= max_dd_pct
+    RUNNING --> STOPPED: 停止 / 模式切换 / 重置 / Kill Switch
+    PAUSED_NO_NEW_ENTRIES --> STOPPED: 停止 / 模式切换 / 重置 / Kill Switch
+    COOLDOWN_DAILY_LOSS --> STOPPED: 停止 / 模式切换 / 重置 / Kill Switch
+    HALTED_CIRCUIT_BREAKER --> PAUSED_NO_NEW_ENTRIES: 人工手动解除熔断
 ```
 
-**各状态权限约束**：
-- `RUNNING`：全功能正常运作，AI 可开平仓、挂撤单、调整止盈止损。
-- `PAUSED_NO_NEW_ENTRIES`：拦截一切 `OPEN_MARKET` / `PLACE_LIMIT_ENTRY`，但仍唤醒 AI 管理已有持仓（移损/止盈/平仓），确保在仓头寸不失管。
-- `COOLDOWN_DAILY_LOSS`：触发时自动撤销所有未成交开仓挂单；已有持仓继续由交易所端止损单及 AI 保护性管理守护，禁止任何新开仓，冷却期满自动恢复 `RUNNING`。
-- `HALTED_CIRCUIT_BREAKER`：触发时自动撤销全部挂单并**市价全平所有持仓**，彻底锁定系统，必须由用户在 Web 后台二次确认并手动解除熔断。
+### 4.2 五级优先唤醒与 `Single-Flight` 并发锁
 
-### 4.2 五级唤醒触发器与 Single-Flight 并发控制
+`WakeupScheduler` 使用优先队列 + 防抖合并 + 异步互斥锁 `execution_lock()`（同时用于序列化 **AI 决策执行、出入金记账、币安划转同步与数据库重置**）：
 
-采用 **优先队列（Priority Queue）+ 防抖合并（Debounce）+ 单飞互斥锁（Single-Flight Mutex）**：同一时刻只允许存在一个进行中的主操盘手 LLM 决策调用；若决策期间有新事件到达，按最高优先级合并暂存，当前轮次完成后立即执行下一轮（并刷新最新盘面快照），杜绝并发冲突下单。
-
-| 优先级 | 触发类型 (`trigger_type`) | 触发条件 | 冷却 / 防抖策略 |
+| 优先级 | 触发类型 | 触发条件 | 冷却 / 防抖 |
 | :---: | :--- | :--- | :--- |
-| **P0** | `ORDER_FILL_OR_CLOSE` | 限价埋伏单成交、分批止盈单触发、止损单触发、强平或外部手工平仓 | **立即唤醒**，跳过常规冷却（`2s` 内多个成交事件合并为一次） |
-| **P1** | `MACRO_BLACK_SWAN` | 情报管线判定 `BLACK_SWAN_ALERT` 且当前存在持仓或活跃挂单 | 同事件 ID 去重，全局冷却 `10m` |
-| **P2** | `PRICE_WATCH_HIT` | 实时标记价格触发 AI 自设的 `PriceWatchAlert` 价位/区间 | 单闹钟冷却 `3m`（触发后自动置为 `TRIGGERED` 避免刷屏，AI 可重设） |
-| **P3** | `VOLATILITY_OI_ANOMALY` | 任一白名单币种满足：`15m` 振幅 `> 2.0 * ATR(14)`，或 `15m` 成交量 `> 3.0 * MA20(Vol)`，或 `15m` OI 变动绝对值 `> 3.0%` | 单币种冷却 `15m`，全局最小间隔 `2m` |
-| **P4** | `ADAPTIVE_HEARTBEAT` | **有持仓或有未成交挂单**：`15m` K 线收线后 `+2s`；**完全空仓且无挂单**：`1H` K 线收线后 `+2s` | 若前 `3m` 内刚完成更高优先级唤醒，则顺延跳过本次心跳以节省 Token |
+| **P0** | `ORDER_FILL_OR_CLOSE` | 限价单成交、止盈/止损触发、强平或外部手工平仓 | 立即唤醒（`0.5s` 合并窗口） |
+| **P0** | `MANUAL_WAKE` | 用户在后台点击「手动唤醒 AI」 | 立即唤醒 |
+| **P1** | `MACRO_BLACK_SWAN` | `HELPER_NEWS` 判定 `BLACK_SWAN_ALERT` 且当前有持仓 | 同小时去重，全局冷却 `10m` |
+| **P2** | `PRICE_WATCH_HIT` | 实时标记价命中 AI 自设的 `PriceWatchAlert` | 单闹钟冷却 `3m`，触发后置 `TRIGGERED` |
+| **P3** | `VOLATILITY_OI_ANOMALY` | 满足任一：① `1m` 急涨跌 `>= 1.8%` 或 `5m >= 2.2%`；② `5m` 实体 `>= 2.0%` / 振幅 `>= 2.5%` / 放量 `> 4x MA20` 且振幅 `>= 1.5%`；③ `15m` 振幅 `> 2x` 均值 / 放量 `> 3x MA20` / `OI` 变动 `> 3%`。唤醒主脑前先由辅助脑执行限时（`45s`）fail-open 闪查归因（`ANOMALY_WEB_RECON`） | 单币种冷却 `15m`，全局最小间隔 `2m` |
+| **P4** | `ADAPTIVE_HEARTBEAT` | 有持仓或未成交开仓挂单：`15m` 收线触发；完全空仓无挂单：`1H` 收线触发 | 若前 `3m` 内刚完成高优唤醒则跳过 |
 
-> **关键设计**：`15m` 心跳在空仓时自动降频为 `1H` 心跳，既保证持仓时能敏锐跟踪结构与推进保本损，又能在垃圾横盘时间大幅降低无效 Token 消耗和“手痒乱开单”的概率。
+### 4.3 单实例锁、端口递增、优雅排空与重启恢复
+
+- **单实例文件锁**：启动时对 `<DATA_DIR>/.server.lock` 获取非阻塞排他 `fcntl.flock`，防止双进程同时操作同一 SQLite 库或交易所账户。
+- **自动端口递增**：默认从 `TRADE_AGENT_PORT`（`8000`）起尝试绑定，遇占用自动递增（最多 `TRADE_AGENT_MAX_PORT_TRIES`，默认 `100`），实时写入 `<DATA_DIR>/.active_port` 与 `.server.pid`。
+- **无强杀优雅排空**：`stop.sh`、`stop_engine()`、`switch_mode()`、`reset_database()` 以及 `systemd`（`KillMode=process` + `TimeoutStopSec=infinity`）均阻塞等待所有在途 AI 决策、后台复盘任务与 `LLMRouter.wait_until_idle()` 完成后才退出；无头 `agy` 子进程以 `start_new_session=True` 运行，防止父进程退出信号误杀在途推理。
+- **崩溃/重启恢复**：启动时自动执行 K 线缓存预热、过期冷却自动解除、卡死 `RECONCILING` 自愈、实盘启动双向对账与划转同步、未复盘已平仓单自动补齐复盘；限价开仓单的 `leverage` / `initial_risk_usdt` 与模拟盘资金费率槽 `last_funding_slot` 均持久化至 SQLite 防重启丢失或重复扣费。
 
 ---
 
-## 5. AI 交易员认知、三层记忆与 Prompt / 动作协议
+## 5. AI 认知层、策略风格预设与 LLM 路由
 
-### 5.1 三层记忆架构（杜绝上下文失忆）
+### 5.1 三层记忆与经验库作用域
 
-1. **活跃交易剧本 (`ActiveTradeThesis`)** — 工作记忆：
-   - 绑定到每一笔**未成交限价开仓单**和**活跃持仓**。
-   - 记录：`market_regime`（如 `TRENDING_UP` / `RANGING` / `BREAKOUT` / `VOLATILE_REVERSAL`）、`htf_bias`（`4H/1H` 大方向）、`entry_logic`（入场依据）、`invalidation_price`（逻辑失效价位）、`tp_stages`（计划中的分批止盈目标及比例）、`expected_horizon`（预期持仓时长）、`confidence`（0~1）、`latest_management_note`（最近一次持仓复核结论）。
-   - 每次唤醒时原样注入主脑 Prompt，强制 AI 先审视自己当初为何开仓、失效条件是否被触发，杜绝因为一根 `5m` 小阴线恐慌乱平。
-2. **价格关注闹钟 (`PriceWatchAlert`)** — 前瞻记忆：
-   - 当 AI 判断“方向偏多但当前追高盈亏比差，等回踩 `ETH 3,120~3,150` 再考虑”时，调用 `UPSERT_PRICE_ALERT` 埋下唤醒哨兵。
-   - 支持 `ABOVE`（上破）、`BELOW`（下破）、`ENTER_ZONE`（进入区间），附带 `intent_note` 与过期时间 `expires_at`。
-3. **平仓复盘日记 (`TradeReflection`)** — 情景长期记忆：
-   - 每当一笔仓位完全平仓后，后台异步触发一次轻量复盘任务（默认调用 `Helper` 模型，可配置用 `Chief` 模型）。
-   - 输入该笔交易完整生命周期数据：原剧本、开平仓均价、已实现盈亏（扣除手续费与资金费率）、实际风险回报倍数（`R-Multiple`）、持仓时长、**最大不利偏移 `MAE`**（衡量止损是否太紧/太宽）、**最大有利偏移 `MFE`**（衡量止盈是否过早/贪婪回吐）。
-   - 生成结构化教训（`outcome_tag`、`what_worked`、`what_failed`、`actionable_rule`、`regime_tag`）存入 SQLite。
-   - 每次主脑唤醒时，自动检索 **最近 3 条 + 同市场状态 (`regime_tag`) 匹配度最高的 2 条**（最多 5 条，约 `300 Tokens`）注入系统上下文，形成闭环经验进化。
+1. **活跃交易剧本 (`ActiveTradeThesis`)**：绑定每笔活跃持仓/挂单，记录市场状态、大周期偏向、入场逻辑、失效位、分批止盈计划与最新复核笔记。
+2. **价格关注闹钟 (`PriceWatchAlert`)**：支持 `ABOVE` / `BELOW` / `ENTER_ZONE`，避免垃圾时间频繁轮询或追高。
+3. **平仓复盘日记 (`TradeReflection`)**：平仓后异步计算 `MAE / MFE / R-Multiple` 与持仓时长，提炼可执行的 `actionable_rule`；每次主脑唤醒检索**最近 3 条 + 同 `regime_tag` 匹配 2 条**（最多 5 条）。
+   - **作用域规则**：`PAPER` 与 `LIVE` **严格隔离**（互不混用；注：`LIVE` 下的 `DEMO` 与 `MAINNET` 共用 `mode='LIVE'`）。同一模式内跨币种、跨策略风格、跨大模型切换通用。
 
-### 5.2 主操盘手（Chief Trader）System Prompt 核心原则
+### 5.2 提示词语言约定、多空双向与策略风格预设
 
-> 统一语言约定：所有运行时发送给 LLM 的系统提示词与回灌记忆上下文（`prompts.py`、`llm_router.py` 无头指令与重试提示、唤醒触发摘要、`MacroHazardState` 默认摘要、复盘兜底规则及连通性探测）统一使用英文，以提升指令遵循稳定性与 Token 效率。
->
-> 联网情报分层（方案 A）：仅辅助情报脑（`HELPER_NEWS`）启用只读 Web Search（`enable_web_search=True`），负责每 30 分钟主动巡检未来 24h 宏观日历与突发风险，以及在 `VOLATILITY_OI_ANOMALY` 异动时先执行限时 fail-open 归因急查（严禁引用网页陈旧价格，实时报价仅取自币安 WebSocket）；主操盘手（`CHIEF_TRADER`）与复盘脑（`HELPER_REFLECTION`）保持零工具单轮推理，兼顾延迟与防 Prompt 注入隔离。
+- **统一英文提示词**：所有运行时发送给 LLM 的系统提示词、无头指令、重试提示、触发摘要与默认宏观/复盘兜底文案统一使用纯英文（由自动化测试强制校验零中文字符），提高指令遵循稳定度与 Token 效率。
+- **多空双向对称**：提示词要求结合多周期趋势与 `relative_strength` **做多最强势币种、做空最弱势币种**；硬风控与双模式执行层对 `LONG` / `SHORT` 完全对称支持。
+- **三档可切换策略风格预设**（单真相源位于 `backend/app/domain/models.py` 的 `STRATEGY_STYLE_PRESETS`，可一键套用并在后台继续微调）：
 
-1. **反过度交易铁律**：空仓等待是职业交易员最常见的仓位。若当前多空结构矛盾、盈亏比不足或处于重大数据公布前夕，必须优先输出 `WAIT_NO_ACTION` 并挂好价格闹钟。
-2. **自上而下共振原则**：以 `4H / 1H` 决定交易方向（顺大势优先）与核心支撑阻力；仅在 `15m / 5m` 出现结构确认、回踩确认或量价/CVD 背离时扣动扳机。
-3. **最低盈亏比约束**：新开仓的第一/加权止盈目标相对止损的预期盈亏比必须满足 `Reward:Risk >= 1.5`（含预估手续费），否则放弃交易。
-4. **剧本一致性约束**：持仓期间，除非逻辑失效价位被实体突破、关键结构反转或出现 `BLACK_SWAN_ALERT`，否则尊重预设止盈止损与持仓周期，不因盘中噪音频繁手动平仓。
-5. **动态风险释放**：当浮盈达到 `>= 1.0R` 或命中 `TP1` 后，积极评估是否将止损推至保本位（覆盖双边手续费）或结构移动止损位，锁住下限风险并释放组合风险预算。
-6. **只做决策与仓位意图，不心算底层下单精度**：AI 给出意图风险比例（`risk_pct`）或期望张数与止损价，最终下单数量、杠杆安全校验与交易精度由确定性硬风控引擎与执行层精确计算。
+| 预设档位 (`StrategyStyle`) | 默认收益模式 | 最高杠杆 | 单笔风险 | 组合风险敞口 | 最大并发仓 | 最小止损距离 | 单币/总保证金上限 | 日回撤/冷却 | 总熔断回撤 | 最低净 R:R | 风格指令侧重点 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`CONSERVATIVE`**（保守） | `SIMPLE` | `6x` | `1.0%` | `2.5%` | `1` | `0.40%` | `25% / 50%` | `3.0% / 18h` | `12.0%` | `2.0` | 严控回撤优先；须 4H+1H 严格共振，宏观非 `NORMAL` 观望 |
+| **`BALANCED`**（平衡，默认） | `COMPOUND` | `15x` | `2.0%` | `5.0%` | `2` | `0.30%` | `40% / 80%` | `6.0% / 12h` | `25.0%` | `1.5` | 机构波段默认档；顺大势回踩确认，平衡频率与盈亏比 |
+| **`AGGRESSIVE`**（进取） | `COMPOUND` | `20x` | `3.0%` | `8.0%` | `3` | `0.25%` | `55% / 90%` | `9.0% / 8h` | `35.0%` | `1.2` | 趋势延续 + 区间极值/动量突破，积极使用限价埋伏单 |
 
-### 5.3 LLM 多模型路由
+> 所有预设均保持 `allow_pyramiding = False`（默认关闭顺势加仓）并保留用户自定义的手续费与滑点设置。
 
-通过统一 `LLMRouter` 适配器（基于标准 HTTPX / LiteLLM 兼容接口或厂商原生 SDK）实现：
-- 可独立配置 **`chief_trader` 模型**（例如 Claude 3.7/4 Sonnet、GPT-4o/o3、Gemini 2.5 Pro、DeepSeek R1/V3）与 **`helper` 轻量模型**（例如 Gemini Flash、GPT-4o-mini、DeepSeek V3）。
-- 支持 OpenRouter 或任意 OpenAI 兼容 Base URL；同时支持 **`agy_cli`（本地 Antigravity CLI 无头免 Key 模式）**，通过隔离临时目录调用 `agy -p ... --output-format json --json-schema ... --sandbox` 复用本机订阅登录态。
-- 每次调用均强制启用 Structured Outputs / JSON Mode 并经 **Pydantic v2** 严格校验；若 JSON 格式偶发损坏，最多自动带报错提示重试 `1` 次，仍失败则视为 `WAIT_NO_ACTION` 并记录告警。
-- 自动记录每次调用的 `prompt_tokens`、`completion_tokens`、`cached_tokens`、`latency_ms` 供审计日志排查（不做美元费用计费统计）。
+### 5.3 LLM 多模型路由（`LLMRouter`）
+
+- 支持 **OpenAI 兼容接口**（含 DeepSeek / OpenRouter / 自定义 Base URL）、**Anthropic Claude**、**Google Gemini** 与免 API Key 的本地 **`agy_cli`**（Antigravity CLI 无头模式）。
+- **超时与错误诊断**：
+  - 主操盘手（`CHIEF_TRADER`）：**`300s`（5 分钟）**（同时覆盖 HTTP API 与 `agy_cli`）。
+  - 辅助脑（`HELPER_NEWS` / `HELPER_REFLECTION`）与连通测试：HTTP 默认 **`45s`**，`agy_cli` 默认 **`120s`**（`ANOMALY_WEB_RECON` 外层限时 `45s` fail-open）。
+  - 捕获异常时强制携带异常类名（例如 `ReadTimeout (timeout=300s)` / `TimeoutError: agy CLI timed out after 300s`），避免空消息异常被吞成模糊提示。
+- **重试策略**：JSON/Schema 解析失败（`PARSE_ERROR`）自动带报错信息重试 `1` 次；HTTP `400` 扩展参数不兼容（如 `web_search` / `response_format`）或旧版 `agy` 标志不识别时自动降级重试 `1` 次。网络超时/限流/`5xx` 报错则安全跳过本轮（不乱下单，既有止损单保持有效）。
+- **`agy_cli` 隔离与非 root 兼容**：每次推理在空的 `tempfile.TemporaryDirectory`（`cwd=tmp_cwd`）中执行，启用 `AGY_CLI_NONINTERACTIVE_HEADLESS=true` 与 `--sandbox`（绝不把 `cwd` 设为项目目录，防止加载 `AGENTS.md` 扫描代码）；路径探测通过 `_safe_exists()` / `is_agy_auth_ready()` 安全吞掉 `PermissionError`，兼容非 root Linux 用户与 CI 环境。
+- 仅记录 Token 计数（`prompt_tokens` / `completion_tokens` / `cached_tokens`）与 `latency_ms` 供日志排查，不做美元计费统计。
 
 ### 5.4 结构化决策输出 JSON Schema
 
 ```json
 {
-  "market_assessment": "BTC 4H 上升趋势完整，1H 放量回踩 96,200 支撑且 CVD 企稳；ETH 相对 BTC 偏弱；SOL 资金费率略高不宜追多。",
-  "inner_monologue": "当前 BTC 处于关键结构位上方，符合 15m 顺势回踩剧本。选择在 96,350 挂限价多单埋伏而非市价追高，止损放在前低 95,480 下方留出 0.25x ATR 缓冲，目标分两批止盈于 97,900 和 99,200。",
+  "market_assessment": "BTC 4H uptrend intact; 1H pulling back to 96,200 support with stabilizing CVD. ETH lags BTC; SOL funding elevated.",
+  "inner_monologue": "Wait for pullback fill via limit long rather than chasing extended candles. SL sits beyond swing low with ATR buffer.",
   "actions": [
     {
       "action": "PLACE_LIMIT_ENTRY",
@@ -252,227 +239,105 @@ stateDiagram-v2
       "thesis": {
         "market_regime": "TRENDING_UP",
         "htf_bias": "BULLISH",
-        "entry_logic": "4H 多头结构 + 1H POC 与前高顶底转换支撑 + 15m 缩量回踩",
+        "entry_logic": "4H bull structure + 1H POC retest + 15m pullback",
         "invalidation_price": 95480.0,
         "expected_horizon": "4h-24h",
         "confidence": 0.72
       }
-    },
-    {
-      "action": "UPSERT_PRICE_ALERT",
-      "symbol": "SOLUSDT",
-      "direction": "ENTER_ZONE",
-      "price_low": 212.0,
-      "price_high": 214.5,
-      "intent_note": "等待 SOL 回调至 4H EMA20 附近且资金费率回落后复核做多机会",
-      "expire_minutes": 720
     }
   ]
 }
 ```
 
-#### 支持的全部动作联合类型（`actions[].action`）
-
 | 动作名 | 必填关键字段 | 说明 |
 | :--- | :--- | :--- |
-| `OPEN_MARKET` | `symbol`, `side`, `leverage`, `risk_pct` 或 `qty`, `stop_loss`, `take_profits[]`, `thesis` | 市价立即开仓（原子挂载交易所端止损与分批止盈） |
-| `PLACE_LIMIT_ENTRY` | 同上 + `limit_price`, `expire_minutes` | 在指定价格挂限价开仓埋伏单，超时未成交自动撤单 |
-| `MODIFY_TPSL` | `symbol`, `new_stop_loss`(可选), `new_take_profits[]`(可选), `reason` | 推保本损、移动止损或调整止盈目标（硬风控禁止放大止损） |
-| `PARTIAL_CLOSE` | `symbol`, `close_pct` (`1~99`), `reason` | 市价减仓指定比例，剩余仓位同步更新止损单数量 |
-| `CLOSE_POSITION` | `symbol`, `reason` | 市价全平指定币种持仓并撤销其关联保护单 |
-| `CANCEL_PENDING_ORDER` | `order_id`, `reason` | 撤销指定未成交限价开仓单 |
-| `UPSERT_PRICE_ALERT` | `symbol`, `direction`, `price_low`, `price_high`, `intent_note`, `expire_minutes` | 新增或更新 AI 价格唤醒闹钟 |
-| `DELETE_PRICE_ALERT` | `alert_id`, `reason` | 删除已失效的价格唤醒闹钟 |
-| `WAIT_NO_ACTION` | `reason` | 本轮观望，不执行任何交易变更 |
+| `OPEN_MARKET` | `symbol`, `side`, `leverage`, `risk_pct` 或 `qty`, `stop_loss`, `take_profits[]`, `thesis` | 市价开仓并原子挂载止损与分批止盈 |
+| `PLACE_LIMIT_ENTRY` | 同上 + `limit_price`, `expire_minutes` | 限价埋伏单，过期自动撤单 |
+| `MODIFY_TPSL` | `symbol`, `new_stop_loss`(可选), `new_take_profits[]`(可选), `reason` | 收紧止损或调整止盈（严禁放大止损） |
+| `PARTIAL_CLOSE` | `symbol`, `close_pct` (`1~99`), `reason` | 市价减仓并同步缩减止损数量 |
+| `CLOSE_POSITION` | `symbol`, `reason` | 市价全平并撤销关联保护单 |
+| `CANCEL_PENDING_ORDER` | `order_id`, `reason` | 撤销未成交限价开仓单 |
+| `UPSERT_PRICE_ALERT` | `symbol`, `direction`, `price_low`, `price_high`, `intent_note`, `expire_minutes` | 新增/更新价格唤醒闹钟 |
+| `DELETE_PRICE_ALERT` | `alert_id`, `reason` | 删除价格唤醒闹钟 |
+| `WAIT_NO_ACTION` | `reason` | 本轮观望 |
 
 ---
 
-## 6. 确定性硬风控引擎与数学公式
+## 6. 确定性硬风控引擎与资金账户体系
 
-硬风控引擎（`RiskEngine`）完全由确定性 Python 代码实现，LLM **无任何参数或权限可以绕过它**。所有阈值均存储在 `system_config` 中供用户随时在后台调整。
+硬风控引擎（`RiskEngine`）位于 `backend/app/risk/risk_engine.py`，全链路严格使用 `Decimal` 计算，LLM 绝无权限绕过。
 
-### Rule 0：独立本金配额与风险计算基数
+### 6.1 核心硬风控规则（Rule 0 ~ Rule 6）
 
-设用户指派的初始本金配额为 $P_0$，系统账本追踪的累计已实现盈亏（扣除手续费与资金费率）为 $\text{PnL}_{\text{realized}}$，当前未实现浮盈亏为 $\text{PnL}_{\text{unrealized}}$：
+- **Rule 0（独立本金配额与下单基数）**：记有效本金池为 $P$，累计已提取利润为 $W_p$，留存已实现盈亏 $R_{\text{net}} = \text{PnL}_{\text{realized}} - W_p$，总权益 $E_{\text{current}} = P + R_{\text{net}} + \text{PnL}_{\text{unrealized}}$：
+  - `COMPOUND`（自动复利）：$E_{\text{base}} = P + R_{\text{net}} + \min(0, \text{PnL}_{\text{unrealized}})$（不提前放大未落袋浮盈，立即承认浮亏）。
+  - `SIMPLE`（单利锁利）：锁定利润 $P_{\text{locked}} = \max(0, R_{\text{net}})$，$E_{\text{base}} = P + \min(0, R_{\text{net}}) + \min(0, \text{PnL}_{\text{unrealized}})$。
+  - `LIVE` 模式额外守卫：币安真实合约可用余额必须满足 $\text{available} \ge \text{Margin}_{\text{required}} \times 1.05$。
+- **Rule 1（强制止损、最小距离与强平安全垫）**：开仓必带合法方向 `stop_loss`；满足 $|P_{\text{entry}} - P_{\text{sl}}| / P_{\text{entry}} \ge d_{\min}$ 且 $|P_{\text{entry}} - P_{\text{sl}}| \le 0.70 \times |P_{\text{entry}} - P_{\text{liq}}|$（不满足时自动尝试降杠杆，仍不满足则硬拒绝）。
+- **Rule 2（以损定量）**：有效风险率 $r_{\text{eff}} = \min(\text{risk\_pct}, r_{\text{single}})$，单笔最大数量 $Q_{\max} = \frac{E_{\text{base}} \cdot r_{\text{eff}}}{|P_{\text{entry}} - P_{\text{sl}}| + 2 \cdot P_{\text{entry}} \cdot f_{\text{taker}}}$；最终数量按交易所 `stepSize` **向下取整** 并校验 `minQty` / `minNotional`。
+- **Rule 3（杠杆与保证金上限）**：$1 \le L \le L_{\max}$；单币保证金占用 `<= max_symbol_margin_pct`；总保证金占用 `<= max_total_margin_pct`。
+- **Rule 4（组合总敞口预算）**：并发持仓与挂单币种数 `<= max_concurrent_positions`；总在险敞口 $\sum R_{\text{open}, i} + R_{\text{new}} \le r_{\text{portfolio}} \cdot E_{\text{base}}$。止损推至保本位（覆盖双边手续费）后该仓 $R_{\text{open}, i} = 0$，释放风险预算。
+- **Rule 5（反马丁格尔与严禁扩大止损）**：严禁浮亏加仓；`MODIFY_TPSL` 多单禁止下移止损、空单禁止上移止损，且新止损不得穿越当前标记价。
+- **Rule 6（双重回撤熔断）**：
+  - 单日回撤 $\ge d_{\text{daily}}$：撤销开仓挂单并进入 `COOLDOWN_DAILY_LOSS`（持续 `cooldown_hours`）。
+  - 总高点回撤 $\ge d_{\text{max}}$：执行 `emergency_close_all()` 并锁定 `HALTED_CIRCUIT_BREAKER` 等待人工解除。
+  - **出入金基线等比例缩放**：划转导致 `active_equity` 从 $E_{\text{before}}$ 变为 $E_{\text{after}}$ 时，先对齐 UTC 零点再按 $\text{scale} = E_{\text{after}} / E_{\text{before}}$ 缩放 `hwm_equity_usdt` 与 `day_start_equity_usdt`，使出入金瞬间总回撤%与当日回撤%严格不变。
 
-- **自动复利模式 (`COMPOUND`)**（默认）：
+### 6.2 出入金账本、`NAV / TWR%` 与币安自动同步
 
-$$E_{\text{current}} = P_0 + \text{PnL}_{\text{realized}} + \text{PnL}_{\text{unrealized}}$$
+- **双模式完全隔离**：`capital_accounts` 按 `mode`（`PAPER` / `LIVE`）主键隔离存储本金池、已提利润、基金总份额 `nav_shares`、回撤基线与币安划转同步水位 `last_transfer_sync_ms`；切换模式或重置模拟盘互不覆盖。
+- **只追加审计流水 (`capital_transfers`)**：不提供删除接口，手工填错金额通过补录反向划转冲正；`equity_snapshots.nav` 同步记录份额净值用于前端剔除出入金跳变绘图。
+- **出金顺序与安全校验**：
+  - 优先扣减可提留存盈利 $d_{\text{profit}} = \min(\Delta, \max(0, R_{\text{net}}))$，不足部分扣减本金池 $P$（`SIMPLE` 模式下只提锁定利润时本金池与 `active_equity` 不变）。
+  - 允许持仓期间提取闲置资金，但手动出金必须扣除 `持仓已用保证金 + 挂单开仓保证金 + 浮亏缓冲 + 5% 安全垫 + 1 USDT 留存余量`。
+- **实盘币安 `TRANSFER` 自动同步**：在启动对账、开启引擎及每 `60s` 维护循环中调用 `fapiPrivateGetIncome(incomeType="TRANSFER")`（仅取 `USDT`），按唯一 `(mode, exchange_tran_id)` 幂等入账；空账本支持一键「对齐币安余额」并锚定同步水位，防止回溯旧历史。
+- **首次本金修改与锁定**：某模式尚无任何持仓或划转记录时，允许在「系统配置」直接修改 `initial_principal_usdt`（同步重置 `hwm_equity_usdt`、`day_start_equity_usdt` 与 `nav_shares`，避免小本金首启误触发熔断）；一旦产生交易或划转记录后自动锁定只读，统一走「出入金 / 同步币安」入口。
 
-$$E_{\text{base}} = P_0 + \text{PnL}_{\text{realized}} + \min(0, \text{PnL}_{\text{unrealized}})$$
+### 6.3 小本金实盘最小下单门槛参考
 
-> 设计意图：下单风险基数 $E_{\text{base}}$ 采纳“**不把未落袋浮盈提前放大加杠杆，但立即承认浮亏缩减仓位**”的保守机构准则，杜绝单边行情浮盈滚动满仓后一次急回调吞噬本金。
->
-> **出入金与利润提取**：系统通过 `capital_accounts`（双模式隔离）维护有效本金池 $P$、累计已提取利润 $W_p$ 与基金份额 `nav_shares`。记留存已实现盈亏 $R_{\text{net}} = \text{PnL}_{\text{realized}} - W_p$，则 $E_{\text{current}} = P + R_{\text{net}} + \text{PnL}_{\text{unrealized}}$。出金时优先扣减可提留存利润 $\min(\Delta, \max(0, R_{\text{net}}))$，不足部分扣减本金池 $P$；在 `SIMPLE` 模式下仅提取锁定利润不会改变本金池与 `active_equity`。同时按划转前净值 $\text{NAV}$ 申购/赎回份额，确保时间加权收益率 $\text{TWR\%} = (\text{NAV} - 1)\times 100\%$ 不受出入金稀释。
+交易所对永续合约有硬性 `minNotional` 限制（默认值见 `models.py`，实盘以 `exchangeInfo` 为准）：
 
-- **单利锁利模式 (`SIMPLE`)**：
-
-$$P_{\text{locked}} = \max(0, \text{PnL}_{\text{realized}})$$
-
-$$E_{\text{base}} = P_0 + \min(0, \text{PnL}_{\text{realized}}) + \min(0, \text{PnL}_{\text{unrealized}})$$
-
-正的已实现利润全部进入锁定利润池 $P_{\text{locked}}$，绝不参与后续风险敞口放大；若发生亏损则仍实时缩减下单基数。
-
-- **实盘可用余额守卫**：在 `BinanceLiveBroker` 模式下，额外校验币安实际合约可用余额是否满足：
-
-$$\text{binance\_available\_usdt} \ge \text{Margin}_{\text{required}} \times 1.05$$
-
-### Rule 1：强制真实止损与止损距离/强平安全垫校验
-
-1. 所有 `OPEN_MARKET` / `PLACE_LIMIT_ENTRY` 必须包含合法 `stop_loss`（多单满足 $P_{\text{sl}} < P_{\text{entry}}$，空单满足 $P_{\text{sl}} > P_{\text{entry}}$），否则直接硬拒绝。
-2. **最小止损距离**（防止过窄噪音扫损或手续费吞噬）：
-
-$$\frac{|P_{\text{entry}} - P_{\text{sl}}|}{P_{\text{entry}}} \ge d_{\min} \quad (\text{默认 } d_{\min} = 0.30\%)$$
-
-3. **逐仓强平安全垫**（止损必须显著早于逐仓强平价 $P_{\text{liq}}$ 触发，防止穿仓）：
-
-$$|P_{\text{entry}} - P_{\text{sl}}| \le 0.70 \times |P_{\text{entry}} - P_{\text{liq}}|$$
-
-其中近似逐仓强平价按币安维持保证金率 $m_{\text{maint}}$（主流行情首档约 `0.4%~0.5%`，实际读取交易所层级表）计算：
-
-$$P_{\text{liq, long}} \approx P_{\text{entry}} \times \left(1 - \frac{1}{L} + m_{\text{maint}}\right), \qquad P_{\text{liq, short}} \approx P_{\text{entry}} \times \left(1 + \frac{1}{L} - m_{\text{maint}}\right)$$
-
-### Rule 2：以损定量（Risk-Based Position Sizing）
-
-根据用户配置的**单笔最大亏损比例** $r_{\text{single}}$（默认 `2.0%`）以及 AI 期望的 `risk_pct`，取有效风险率 $r_{\text{eff}} = \min(\text{risk\_pct}, r_{\text{single}})$：
-
-$$R_{\max} = E_{\text{base}} \times r_{\text{eff}}$$
-
-$$Q_{\max} = \frac{R_{\max}}{|P_{\text{entry}} - P_{\text{sl}}| + 2 \cdot P_{\text{entry}} \cdot f_{\text{taker}}}$$
-
-其中 $f_{\text{taker}}$ 为单边吃单手续费率（默认 `0.0005`，即 `0.05%`），分母纳入双边手续费以防止实际触发止损后亏损超限。
-- 若 AI 指定了 `qty` 且超过 $Q_{\max}$，或计算后超出保证金上限，风控网关执行 **自动向保守方向钳制（Clamp Down）** 并按交易所 `stepSize` 向下取整。
-- 若钳制后的名义价值低于交易所 `minNotional`（如币安部分主流币最小 `5 USDT` / `100 USDT` 门槛），则拒绝该笔开仓并记录原因。
-
-### Rule 3：杠杆封顶与保证金占用上限
-
-- 强制满足 $1 \le L \le L_{\max}$（默认 $L_{\max} = 15\text{x}$）。若 AI 请求杠杆超过 $L_{\max}$，自动钳制到 $L_{\max}$。
-- **单币种最大保证金占用**：$\text{Margin}_{\text{symbol}} \le 0.40 \times E_{\text{base}}$。
-- **账户总已用保证金上限**：$\sum \text{Margin}_{\text{all}} \le 0.80 \times E_{\text{base}}$（始终预留 `>= 20%` 缓冲金防滑点与资金费率扣除）。
-
-### Rule 4：组合总风险敞口预算（Portfolio Open Risk Budget）
-
-- **最大并发持仓数**（含已挂出未成交的限价开仓单）：默认 `2`（上限不超过白名单币种数量）。
-- 对所有活跃持仓与未成交限价开仓单，计算其**当前止损距离对应的剩余下行风险**：
-
-$$R_{\text{open}, i} = \max\left(0,\; \text{direction}_i \cdot (P_{\text{entry}, i} - P_{\text{sl}, i}) \cdot Q_i + 2 \cdot P_{\text{entry}, i} \cdot Q_i \cdot f_{\text{taker}}\right)$$
-
-其中多单 $\text{direction}_i = +1$，空单 $\text{direction}_i = -1$。
-- **铁律**：新单加入后必须满足：
-
-$$\sum_i R_{\text{open}, i} + R_{\text{new}} \le r_{\text{portfolio}} \times E_{\text{base}} \quad (\text{默认 } r_{\text{portfolio}} = 5.0\%)$$
-
-> **亮点机制**：当一笔持仓的止损被 AI 推至**保本位（覆盖双边手续费）**时，其 $R_{\text{open}, i} = 0$，它不再占用组合总风险预算，系统允许 AI 在零额外风险敞口下寻找下一个机会（接近专业基金经理的“Free-Roll”风控哲学）。
-
-### Rule 5：反马丁格尔与严禁扩大止损铁律
-
-1. **禁止浮亏加仓**：若目标币种当前已存在持仓且 `unrealized_pnl <= 0`，硬拒绝一切同方向 `OPEN_MARKET` 与 `PLACE_LIMIT_ENTRY` 加仓请求。仅当已有持仓浮盈 (`unrealized_pnl > 0`) 且新加仓满足全部风控预算时允许顺势浮盈加仓（默认关闭，可在后台勾选开启）。
-2. **禁止移远止损**：在 `MODIFY_TPSL` 中：
-   - 多单必须满足 `new_stop_loss >= current_stop_loss`（只允许上移保护，严禁下移扛单）。
-   - 空单必须满足 `new_stop_loss <= current_stop_loss`（只允许下移保护，严禁上移扛单）。
-   - 同时校验 `new_stop_loss` 不得穿越当前标记价（避免直接触发瞬时市价扫损；若确实需要立即平仓，应调用 `CLOSE_POSITION`）。
-
-### Rule 6：双重回撤熔断机制
-
-1. **单日亏损冷却 (`COOLDOWN_DAILY_LOSS`)**：
-   - 以 UTC `00:00` 权益快照 $E_{\text{day\_start}}$ 为基准，若单日回撤满足：
-
-   $$\frac{E_{\text{day\_start}} - E_{\text{current}}}{E_{\text{day\_start}}} \ge d_{\text{daily}} \quad (\text{默认 } d_{\text{daily}} = 6.0\%)$$
-
-   自动撤销所有未成交开仓挂单并进入 `COOLDOWN_DAILY_LOSS` 状态（默认冷却 `12h`）。
-2. **总历史高点最大回撤熔断 (`HALTED_CIRCUIT_BREAKER`)**：
-   - 实时追踪权益历史高点 $\text{HWM} = \max(P_0, \text{历史最高 } E_{\text{current}})$（单利模式下扣除锁定利润计算回撤基线），若满足：
-
-   $$\frac{\text{HWM} - E_{\text{current}}}{\text{HWM}} \ge d_{\text{max}} \quad (\text{默认 } d_{\text{max}} = 25.0\%)$$
-
-   立即触发 `emergency_close_all()`：撤销全部挂单、市价全平所有持仓、锁死引擎状态为 `HALTED_CIRCUIT_BREAKER` 并等待人工干预重置。
-3. **出入金基线等比例缩放（NAV 口径）**：当划转导致 `active_equity` 从 $E_{\text{before}}$ 变为 $E_{\text{after}}$（且均大于 0）时，先对齐 UTC 零点再按 $\text{scale} = E_{\text{after}} / E_{\text{before}}$ 等比例缩放 `hwm_equity_usdt` 与 `day_start_equity_usdt`，使出入金瞬间总回撤%与当日回撤%严格不变（防止入金稀释亏损逃避止损，也杜绝大额出金误触发熔断）。
-
-### 6.1 原子 Bracket 下单与失败回滚时序
-
-绝不允许出现“开仓单成交了，但止损单挂失败导致裸奔”的状态。执行流程如下：
-
-```mermaid
-sequenceDiagram
-    participant AI as Chief Trader Agent
-    participant RSK as Deterministic Risk Engine
-    participant BRK as IBroker (Live / Paper)
-    participant EX as Binance USDT-M
-
-    AI->>RSK: 提交 OPEN_MARKET (带 stop_loss 与 take_profits)
-    RSK->>RSK: 校验 Rule 0 ~ Rule 6 并计算钳制后 qty / leverage
-    alt 风控拒绝
-        RSK-->>AI: 记录审计日志 (REJECTED) 并跳过执行
-    else 风控通过 (APPROVED / CLAMPED)
-        RSK->>BRK: open_bracket_order(symbol, side, qty, leverage, sl, tps)
-        BRK->>EX: 1. 确保 ISOLATED 模式与目标杠杆
-        BRK->>EX: 2. 下达主市价开仓单 (clientOrderId = ta_...)
-        EX-->>BRK: 主单成交 (avgPrice, executedQty)
-        BRK->>EX: 3. 挂载 STOP_MARKET (workingType=MARK_PRICE, reduceOnly=true)
-        alt 止损单挂载失败 (重试 2 次仍失败)
-            BRK->>EX: 紧急执行 reduceOnly 市价全平回滚!
-            EX-->>BRK: 回滚平仓完成
-            BRK-->>RSK: 抛出 BracketRollbackError (记录高危告警)
-        else 止损单挂载成功
-            BRK->>EX: 4. 挂载分批 TAKE_PROFIT_MARKET (reduceOnly=true)
-            BRK-->>RSK: 返回完整成交与保护单快照 (写入 SQLite)
-        end
-    end
-```
+| 交易对 | 最小下单量 (`minQty`) | 最小名义价值 (`minNotional`) | 小本金建议 |
+| :--- | :---: | :---: | :--- |
+| `BTCUSDT` | `0.001 BTC` | `100 USDT` | `50~200 USDT` 阶段以损定量易低于 `100 USDT` 被拦截，建议积累后再加入 |
+| `ETHUSDT` | `0.001 ETH` | `20 USDT` | 适合小本金起步 |
+| `SOLUSDT` | `0.01 SOL` | `5 USDT` | 颗粒度最细，对小本金最友好 |
 
 ---
 
-## 7. 双模式执行层与状态对账容灾
+## 7. 双模式执行层、原子 Bracket 与状态对账
 
 ### 7.1 统一 `IBroker` 抽象协议
 
-```python
-class IBroker(Protocol):
-    async def initialize(self, symbols: list[str]) -> None: ...
-    async def get_account_balance(self) -> AccountBalance: ...
-    async def get_positions(self) -> list[BrokerPosition]: ...
-    async def get_open_orders(self, symbol: str | None = None) -> list[BrokerOrder]: ...
-    async def set_leverage_and_margin_mode(self, symbol: str, leverage: int) -> None: ...
-    async def open_bracket_order(self, req: OpenBracketRequest) -> BracketResult: ...
-    async def place_limit_bracket_order(self, req: LimitBracketRequest) -> BrokerOrder: ...
-    async def update_tpsl(self, symbol: str, new_sl: Decimal | None, new_tps: list[TPStage] | None) -> None: ...
-    async def close_position(self, symbol: str, close_pct: Decimal = Decimal("100")) -> BrokerOrder: ...
-    async def cancel_order(self, symbol: str, order_id: str) -> None: ...
-    async def emergency_close_all(self, reason: str) -> list[BrokerOrder]: ...
-```
+`PaperBroker` 与 `BinanceLiveBroker` 实现统一 `IBroker` 协议：`initialize`、`get_account_balance`、`get_positions`、`get_open_orders`、`set_leverage_and_margin_mode`、`open_bracket_order`、`place_limit_bracket_order`、`update_tpsl`、`close_position`、`cancel_order`、`emergency_close_all`。
 
-### 7.2 `PaperBroker`（真实盘面本地模拟撮合引擎）
+### 7.2 `PaperBroker`（真实盘面本地模拟撮合）
 
-直接使用 Binance 主网实时 WebSocket 数据源，在本地持久化维护虚拟合约账户，力求无限逼近实盘体验：
-- **市价成交价格与滑点**：开多/平空取实时 `best_ask * (1 + slippage_bps)`；开空/平多取实时 `best_bid * (1 - slippage_bps)`（默认 `slippage_bps = 2`，即 `0.02%`）。
-- **限价挂单撮合**：仅当实时 `best_ask <= limit_price`（买单）或 `best_bid >= limit_price`（卖单）时判定成交（不模拟插针瞬间未击穿盘口的虚假成交）。成交立即触发 `ORDER_FILL_OR_CLOSE` 并在本地挂载关联止损/止盈条件单。
-- **手续费模型**：`maker_fee = 0.0002`（`0.02%`），`taker_fee = 0.0005`（`0.05%`），可后台按 VIP 等级调整。
-- **止损 / 止盈 / 强平触发**：在每秒 `markPrice@1s` 回调中精确检查条件单触发价与逐仓强平价，触发后按当前盘口价加滑点成交并结算已实现盈亏。
-- **资金费率结算**：每到 UTC `00:00 / 08:00 / 16:00`，按实际持仓名义价值与最新 `fundingRate` 自动扣除或补贴资金费用，记录至账本。
+直接基于币安主网实时行情撮合：市价按 `best_ask/best_bid` 叠加滑点（默认 `2 bps`），限价仅在盘口真正击穿时成交；每秒 `markPrice@1s` 检查强平与止盈止损；按 `maker_fee=0.02%` / `taker_fee=0.05%` 计费；每 UTC `00:00 / 08:00 / 16:00` 幂等结算资金费率。
 
-### 7.3 `BinanceLiveBroker`（币安实盘执行引擎）
+### 7.3 `BinanceLiveBroker`（币安实盘引擎）
 
-- **轻量单模块 CCXT 接入**：统一通过 `backend/app/execution/ccxt_utils.py` 按需导入 `from ccxt.async_support.binanceusdm import binanceusdm`（严禁顶层 `import ccxt`，避免加载 100+ 交易所定义导致 ~80 MB RSS 额外常驻内存）；覆盖 `BinanceLiveBroker`、`BinanceWebSocketHub.backfill_klines` 与 `DerivativesPoller`。
-- **双环境支持（仅保留 `MAINNET` 与 `DEMO`，移除旧版 `TESTNET`）**：`MAINNET` 连接 `fapi.binance.com`；`DEMO` 通过 `enable_demo_trading(True)` 连接币安统一模拟交易 `demo-fapi.binance.com`（`https://demo.binance.com`），同时保留主网 `fapiData` 用于衍生品情绪数据轮询（旧库若残留 `'TESTNET'` 在读取时安全映射为 `DEMO`）。
-- **专用 CCXT / 币安代理**：支持通过 WebUI 配置加密存储的 `proxy_url_enc`（或环境变量 `BINANCE_PROXY` 回退），兼容 HTTP / HTTPS `CONNECT` / SOCKS4 / SOCKS5（含 `socks5h` 远端 DNS 与 `aiohttp_trust_env=False` 防止系统代理泄漏），且**严格仅作用于 CCXT 与币安行情 WebSocket**，不接管 `LLMRouter` 或 `NewsMacroWorker`。
-- **启动安全初始化**：自动对白名单每个币种调用 `set_margin_mode(ISOLATED)` 与 `set_position_mode(One-Way / dualSidePosition=false)`；若检测到账户存在非本系统挂单或异常全仓持仓，阻断进入 `RUNNING` 并在后台告警。
-- **订单幂等与归属标识**：所有由本系统发出的订单均携带前缀 **`ta_<short_uuid>`** 的 `newClientOrderId`，避免误删或误管用户在币安 App 上手工操作的其他订单。
-- **条件单类型与 CCXT v4 `algoOrder` 路由**：统一使用 `STOP_MARKET` 与 `TAKE_PROFIT_MARKET`，强制设置 `workingType = "MARK_PRICE"`（防现货/合约盘口瞬时插针误扫损）及 `reduceOnly = True`（绝不允许止盈止损单意外反向开仓）；通过 CCXT v4 的 `algoOrder` 端点（`trigger=True`）执行挂单、查询（`openAlgoOrders`）与撤单。
-- **精度严格量化**：从币安 `exchangeInfo` 加载各币种 `tickSize`、`stepSize`、`minQty`、`minNotional`，使用 Python `Decimal` 精确计算与截断（严禁浮点数直接传给交易所接口）。
-- **先挂新单再撤旧单**（针对 `update_tpsl`）：修改止损价时，先成功提交新 `STOP_MARKET` 单，确认受理后再撤销旧止损单，杜绝修改窗口期内仓位短时裸奔；若交易所返回 `reduceOnly` 额度冲突报错，则执行原子替换并捕获异常回滚。
+- **轻量化单模块 CCXT**：仅在 `execution/ccxt_utils.py` 中导入 `from ccxt.async_support.binanceusdm import binanceusdm`（严禁顶层 `import ccxt`）。
+- **双环境支持**：`MAINNET` 连接 `fapi.binance.com`；`DEMO` 经 `enable_demo_trading(True)` 连接币安统一模拟交易 `demo-fapi.binance.com`（`https://demo.binance.com`），衍生品情绪数据仍拉取主网公开接口。
+- **专用代理隔离**：WebUI 加密配置的 `proxy_url_enc` 或 `BINANCE_PROXY` 支持 HTTP / HTTPS / SOCKS4 / SOCKS5（含 `socks5h` 远端 DNS，`aiohttp_trust_env=False`），严格仅用于 CCXT 与币安行情 WS，绝不注入 `LLMRouter` 或 `NewsMacroWorker`。
+- **`ta_` 前缀隔离**：所有系统订单 `newClientOrderId` 带 `ta_` 前缀，绝不误管/误撤用户在币安 App 的手工订单。
+- **原子 Bracket 与先挂后撤**：
+  - 开仓主单成交后立即挂载 `STOP_MARKET`（`workingType="MARK_PRICE"`, `reduceOnly=True`，走 CCXT v4 `algoOrder` 端点）；重试 `3` 次仍失败则立即市价 `reduceOnly` 平仓回滚并抛出 `BracketRollbackError`。
+  - `update_tpsl` 更新止损时**先挂新止损单，确认成功后再撤旧止损单**，杜绝裸奔窗口。
+- **SQLite 外键写入顺序**：启用 `PRAGMA foreign_keys = ON` 后，落库任何关联 `position_id` 的订单前必须先执行 `upsert_position()` 再执行 `upsert_order()`。
 
-### 7.4 状态对账与容灾恢复 (`StateReconciler`)
+### 7.4 双向状态对账与容灾 (`StateReconciler`)
 
-系统启动时及运行期间每 **`60s`** 执行一次双向状态对账：
-- **场景 A（服务器重启/断电恢复）**：从 SQLite 加载活跃剧本与本金账本，拉取交易所真实持仓与挂单，无缝接管已有保护单与 `15m` 持仓管理心跳。
-- **场景 B（用户在币安 App 手工平仓）**：发现本地记录为 `OPEN` 但交易所已无持仓 -> 自动拉取成交明细核算实际盈亏、标记本地仓位为 `CLOSED_EXTERNAL`、撤销遗留孤儿止盈止损单、补写复盘日记并推送 `ORDER_FILL_OR_CLOSE` 事件通知 AI。
-- **场景 C（交易所持仓缺少保护性止损单）**：立即触发高危告警，自动按原剧本的 `invalidation_price` 补挂止损单；若原止损价已被跌破则直接执行市价保护平仓。
+启动时及每 `60s` 运行一次三阶段对账：
+- **Phase 0（限价挂单对账）**：检测停机期间已成交或外部撤销的 `ta_` 限价单，过期自动撤单，已成交则自动接管并补挂止损保护。
+- **Phase 1（活跃持仓对账）**：外部/手工全平自动拉取成交明细结转并补触发复盘；部分止盈自动结算盈亏并按剩余数量重置止损单；发现持仓缺失止损单则按 `invalidation_price` 补挂（已跌破则立即市价保护平仓）。
+- **Phase 2（孤儿 `ta_` 持仓接管）**：自动接管归属本系统的未入库持仓并确保有止损保护，忽略纯手工无关仓位。
 
 ---
 
-## 8. SQLite (WAL) 数据库表结构设计
+## 8. SQLite (WAL) 数据库表结构（10 张核心表）
 
-数据库文件默认位于 `/data/trade_agent.db`，启动时固定执行：
+默认路径 `./data/trade_agent.db`（可通过 `TRADE_AGENT_DATA_DIR` / `TRADE_AGENT_DB_PATH` 覆盖）。连接时固定执行：
 ```sql
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -480,10 +345,8 @@ PRAGMA foreign_keys = ON;
 PRAGMA cache_size = -16000;
 ```
 
-### 8.1 完整 DDL（10 张核心表）
-
 ```sql
--- 1. 系统运行配置表 (含加密存储的 API 密钥、风控阈值、模型路由、运行模式)
+-- 1. 系统运行配置表
 CREATE TABLE IF NOT EXISTS system_config (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     engine_state TEXT NOT NULL DEFAULT 'STOPPED',
@@ -492,21 +355,14 @@ CREATE TABLE IF NOT EXISTS system_config (
     strategy_style TEXT NOT NULL DEFAULT 'BALANCED',       -- 'CONSERVATIVE' | 'BALANCED' | 'AGGRESSIVE'
     initial_principal_usdt REAL NOT NULL DEFAULT 1000.0,
     whitelist_symbols_json TEXT NOT NULL DEFAULT '["BTCUSDT","ETHUSDT","SOLUSDT"]',
-    -- 风控参数 JSON (max_leverage, single_risk_pct, portfolio_risk_pct, min_sl_pct, daily_dd_pct, max_dd_pct 等)
     risk_params_json TEXT NOT NULL,
-    -- LLM 路由配置 JSON (chief_model, helper_model, base_urls, pricing, 加密后的 api_keys)
-    llm_config_json TEXT NOT NULL,
-    -- 交易所加密密钥 (Fernet 加密)
+    llm_config_json TEXT NOT NULL,                         -- chief / helper 的 provider, model, base_url, api_key_enc
     binance_api_key_enc TEXT,
     binance_api_secret_enc TEXT,
-    -- 币安接口环境: 'MAINNET' | 'DEMO'
-    binance_env TEXT NOT NULL DEFAULT 'MAINNET',
-    -- CCXT / 币安专用代理地址 (Fernet 加密)
-    proxy_url_enc TEXT,
-    -- 模拟盘最近一次资金费率结算槽 (防重启窗口内重复扣费)
-    last_funding_slot TEXT,
-    -- 管理员登录密码哈希 (argon2 / bcrypt)
-    admin_password_hash TEXT NOT NULL,
+    binance_env TEXT NOT NULL DEFAULT 'MAINNET',           -- 'MAINNET' | 'DEMO'
+    proxy_url_enc TEXT,                                    -- 仅 CCXT / 币安 WS 使用的加密代理 URL
+    last_funding_slot TEXT,                                -- 模拟盘 8h 资金费率结算幂等槽
+    admin_password_hash TEXT NOT NULL,                     -- 首次部署为空字符串，由 /api/auth/setup 原子写入
     cooldown_until TEXT,
     hwm_equity_usdt REAL NOT NULL DEFAULT 1000.0,
     day_start_equity_usdt REAL NOT NULL DEFAULT 1000.0,
@@ -514,7 +370,7 @@ CREATE TABLE IF NOT EXISTS system_config (
     updated_at TEXT NOT NULL
 );
 
--- 2. 净值与资金曲线快照表 (每 5 分钟及每次平仓后记录)
+-- 2. 净值与资金曲线快照表
 CREATE TABLE IF NOT EXISTS equity_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     mode TEXT NOT NULL,                                    -- 'PAPER' | 'LIVE'
@@ -535,7 +391,7 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_equity_ts ON equity_snapshots(mode, timestamp DESC);
 
--- 2b. 双模式独立资金账户表 (本金池、已提利润、基金份额、回撤基线与币安同步水位)
+-- 3. 双模式独立资金账户表
 CREATE TABLE IF NOT EXISTS capital_accounts (
     mode TEXT PRIMARY KEY,                                 -- 'PAPER' | 'LIVE'
     principal_usdt REAL NOT NULL DEFAULT 1000.0,
@@ -548,7 +404,7 @@ CREATE TABLE IF NOT EXISTS capital_accounts (
     updated_at TEXT NOT NULL
 );
 
--- 2c. 只追加的出入金流水审计表 (币安 TRANSFER 自动同步按 tranId 幂等防重)
+-- 4. 只追加出入金流水审计表
 CREATE TABLE IF NOT EXISTS capital_transfers (
     id TEXT PRIMARY KEY,
     mode TEXT NOT NULL,                                    -- 'PAPER' | 'LIVE'
@@ -571,9 +427,9 @@ CREATE INDEX IF NOT EXISTS idx_transfers_mode_ts ON capital_transfers(mode, crea
 CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_mode_tran_id
     ON capital_transfers(mode, exchange_tran_id) WHERE exchange_tran_id IS NOT NULL;
 
--- 3. 活跃与历史交易剧本表 (ActiveTradeThesis)
+-- 5. 活跃与历史交易剧本表
 CREATE TABLE IF NOT EXISTS trade_theses (
-    id TEXT PRIMARY KEY,                                   -- UUID
+    id TEXT PRIMARY KEY,
     mode TEXT NOT NULL,
     symbol TEXT NOT NULL,
     side TEXT NOT NULL,                                    -- 'LONG' | 'SHORT'
@@ -582,7 +438,7 @@ CREATE TABLE IF NOT EXISTS trade_theses (
     htf_bias TEXT NOT NULL,
     entry_logic TEXT NOT NULL,
     invalidation_price REAL NOT NULL,
-    tp_stages_json TEXT NOT NULL,                          -- JSON array of {price, close_pct, filled}
+    tp_stages_json TEXT NOT NULL,
     expected_horizon TEXT NOT NULL,
     confidence REAL NOT NULL,
     latest_management_note TEXT,
@@ -591,31 +447,31 @@ CREATE TABLE IF NOT EXISTS trade_theses (
 );
 CREATE INDEX IF NOT EXISTS idx_theses_status ON trade_theses(mode, status);
 
--- 4. 持仓与完整成交周期表 (每一笔从开仓到归零的交易生命周期)
+-- 6. 持仓与完整成交周期表
 CREATE TABLE IF NOT EXISTS positions (
-    id TEXT PRIMARY KEY,                                   -- UUID
+    id TEXT PRIMARY KEY,
     thesis_id TEXT NOT NULL REFERENCES trade_theses(id),
-    mode TEXT NOT NULL,                                    -- 'PAPER' | 'LIVE'
+    mode TEXT NOT NULL,
     symbol TEXT NOT NULL,
-    side TEXT NOT NULL,                                    -- 'LONG' | 'SHORT'
+    side TEXT NOT NULL,
     status TEXT NOT NULL,                                  -- 'OPEN' | 'CLOSED' | 'LIQUIDATED' | 'CLOSED_EXTERNAL'
     leverage INTEGER NOT NULL,
     margin_mode TEXT NOT NULL DEFAULT 'ISOLATED',
-    qty_open REAL NOT NULL,                                -- 初始总开仓量
-    qty_remaining REAL NOT NULL,                           -- 当前剩余量
+    qty_open REAL NOT NULL,
+    qty_remaining REAL NOT NULL,
     avg_entry_price REAL NOT NULL,
     avg_exit_price REAL,
     initial_stop_loss REAL NOT NULL,
     current_stop_loss REAL NOT NULL,
     liquidation_price REAL NOT NULL,
     margin_used_usdt REAL NOT NULL,
-    initial_risk_usdt REAL NOT NULL,                       -- 用于计算真实 R-Multiple
+    initial_risk_usdt REAL NOT NULL,
     realized_pnl_usdt REAL NOT NULL DEFAULT 0.0,
     unrealized_pnl_usdt REAL NOT NULL DEFAULT 0.0,
     fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
     funding_paid_usdt REAL NOT NULL DEFAULT 0.0,
-    mae_price REAL,                                        -- 最大不利价格 (计算 MAE)
-    mfe_price REAL,                                        -- 最大有利价格 (计算 MFE)
+    mae_price REAL,
+    mfe_price REAL,
     r_multiple REAL,
     close_reason TEXT,
     opened_at TEXT NOT NULL,
@@ -624,10 +480,10 @@ CREATE TABLE IF NOT EXISTS positions (
 CREATE INDEX IF NOT EXISTS idx_positions_mode_status ON positions(mode, status);
 CREATE INDEX IF NOT EXISTS idx_positions_opened ON positions(mode, opened_at DESC);
 
--- 5. 委托与成交订单表
+-- 7. 委托与成交订单表
 CREATE TABLE IF NOT EXISTS orders (
-    id TEXT PRIMARY KEY,                                   -- 本地 UUID
-    client_order_id TEXT NOT NULL UNIQUE,                  -- 'ta_...' 幂等 ID
+    id TEXT PRIMARY KEY,
+    client_order_id TEXT NOT NULL UNIQUE,                  -- 'ta_' 前缀
     exchange_order_id TEXT,
     position_id TEXT REFERENCES positions(id),
     thesis_id TEXT REFERENCES trade_theses(id),
@@ -646,15 +502,15 @@ CREATE TABLE IF NOT EXISTS orders (
     status TEXT NOT NULL,                                  -- 'NEW' | 'PARTIALLY_FILLED' | 'FILLED' | 'CANCELLED' | 'EXPIRED' | 'REJECTED'
     expire_at TEXT,
     error_message TEXT,
-    leverage INTEGER,                                      -- 限价开仓单杠杆快照（防重启丢失）
-    initial_risk_usdt REAL,                                -- 限价开仓单初始风险额（防重启丢失）
+    leverage INTEGER,                                      -- 限价开仓单杠杆快照
+    initial_risk_usdt REAL,                                -- 限价开仓单初始风险额
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_orders_mode_status ON orders(mode, status);
 CREATE INDEX IF NOT EXISTS idx_orders_pos ON orders(position_id);
 
--- 6. AI 自设价格关注闹钟表
+-- 8. AI 自设价格关注闹钟表
 CREATE TABLE IF NOT EXISTS price_watch_alerts (
     id TEXT PRIMARY KEY,
     mode TEXT NOT NULL,
@@ -670,7 +526,7 @@ CREATE TABLE IF NOT EXISTS price_watch_alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_active ON price_watch_alerts(mode, status, symbol);
 
--- 7. AI 决策思考与风控审计日志表
+-- 9. AI 决策思考与风控审计日志表
 CREATE TABLE IF NOT EXISTS ai_decision_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     mode TEXT NOT NULL,
@@ -681,7 +537,7 @@ CREATE TABLE IF NOT EXISTS ai_decision_logs (
     market_assessment TEXT,
     inner_monologue TEXT,
     raw_actions_json TEXT,
-    risk_audit_json TEXT,                                  -- 每个动作的 APPROVED / CLAMPED / REJECTED 及原因
+    risk_audit_json TEXT,
     execution_results_json TEXT,
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
@@ -692,7 +548,7 @@ CREATE TABLE IF NOT EXISTS ai_decision_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_ai_logs_created ON ai_decision_logs(mode, created_at DESC);
 
--- 8. 平仓复盘与长期经验表 (TradeReflection)
+-- 10. 平仓复盘与长期经验表
 CREATE TABLE IF NOT EXISTS trade_reflections (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     position_id TEXT NOT NULL UNIQUE REFERENCES positions(id),
@@ -715,135 +571,123 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 
 ---
 
-## 9. 轻量级 Web 管理后台与 API 安全规范
+## 9. Web 管理后台与 API 安全规范
 
-### 9.1 云端公网部署安全设计
+### 9.1 安全与分层重置机制
 
-由于服务运行在个人公网云服务器上并可能托管币安实盘 API Key，安全基线如下：
-1. **后台认证**：无需在 `.env` 配置明文初始密码；首次部署时 `system_config.admin_password_hash` 为空字符串，前端通过 `GET /api/auth/status` 识别后弹出初始化页面，提交至原子一次性接口 `POST /api/auth/setup`（`WHERE admin_password_hash = ''` 并发防重放）完成 `argon2id` 哈希落库并签发短期 `HttpOnly + SameSite=Strict` JWT 会话 Cookie；登录接口实施 IP 级速率限制（`5次/分钟`，连续失败指数锁定）。
-2. **静态加密存储**：首次启动自动通过环境变量 `MASTER_ENCRYPTION_KEY` 初始化 `cryptography.fernet` 加密器，币安 `API Key / Secret`、大模型 `API Keys` 与 CCXT / 币安代理地址 `proxy_url_enc` 入库前全部加密，前端回显一律脱敏（API Key 展示 `sk-...a1b2`，带认证的代理地址通过 `mask_proxy_url` 隐藏密码）。
-3. **币安 API 权限最小化**：严格要求用户创建 API Key 时 **仅开启“合约交易”与“读取”权限，绝对禁止开启“提现”权限**，并在币安后台绑定该 2核4G 服务器的公网固定 IP 白名单。
-4. **HTTPS 反向代理**：生产部署建议前置轻量 Caddy / Nginx 终结 TLS（仅开放 443 端口，不对公网裸露 uvicorn 8000 端口）。
+- **首次部署密码初始化**：无需在 `.env` 预置密码。首次访问时 `GET /api/auth/status` 返回 `initialized: false`，前端引导至原子一次性接口 `POST /api/auth/setup`（`WHERE admin_password_hash = ''` 并发防重放）写入 Argon2id 哈希并下发 `HttpOnly + SameSite=Strict` JWT Cookie。登录接口实施 IP 级限速（`5 次/分钟` + 指数锁定）。
+- **静态密钥加密**：`SecretBox`（Fernet）加密存储币安密钥、LLM API Key 与代理地址，API 响应仅返回脱敏值。密钥文件自动持久化至 `<DATA_DIR>/.master.key` 与 `.jwt.key`（权限 `0600`）。
+- **币安最小权限与反向代理**：API Key 仅开启「读取 + 合约交易」，严禁开启「提现」权限；公网部署建议前置 Caddy / Nginx 终结 TLS，不裸露 8000 端口。
+- **分层数据库重置 (`ResetScope`)**：调用 `POST /api/database/reset` 需传入 `confirm: "RESET"`，先优雅停机并排空全部在途 AI / 网络任务，按外键安全顺序删除并执行 `PRAGMA wal_checkpoint(TRUNCATE)` + `VACUUM` 压缩（不创建本地备份）；实盘存在本地未平仓持仓时默认拦截（除非显式传入 `allow_open_live_positions: true`）：
+  - `LIVE_LEDGER`：仅清空 `LIVE`（含 Demo）账本与划转同步水位，保留配置/密钥与 `PAPER` 数据。
+  - `ALL_LEDGERS`：清空 `PAPER` + `LIVE` 全部 8 张交易/日志/划转表，保留密码、模型、密钥、代理与风控配置。
+  - `FACTORY_RESET`：清空全部 10 张表并重建默认种子配置，同时清除会话 Cookie 回到首次设置密码页。
 
-### 9.2 FastAPI 接口规范
+### 9.2 FastAPI REST / WebSocket 接口清单
 
 | 方法 | 路径 | 功能说明 |
 | :--- | :--- | :--- |
-| `GET` | `/api/auth/status` | 查询系统是否已完成首次密码初始化与当前登录态 |
-| `POST` | `/api/auth/setup` | 首次部署一次性设置管理员密码并自动登录 |
-| `POST` | `/api/auth/login` | 密码登录并下发 JWT Cookie |
-| `POST` | `/api/auth/logout` | 注销会话 |
-| `GET` | `/api/dashboard/summary` | 获取当前引擎状态、模式、本金配额、净值、锁定利润、HWM、当日回撤、总风险敞口、Token 今日/累计成本 |
-| `GET` | `/api/equity/history?range=7d` | 获取净值曲线快照序列（用于轻量面积/折线图渲染） |
-| `GET` | `/api/positions/active` | 获取当前持仓 + 绑定交易剧本 + 活跃保护单 |
-| `GET` | `/api/positions/history?page=1` | 分页查询历史平仓记录与复盘摘要 |
-| `GET` | `/api/orders/pending` | 获取未成交限价开仓埋伏单与止盈止损条件单 |
-| `GET` | `/api/alerts` | 获取 AI 自设活跃及近期已触发价格唤醒闹钟 |
-| `GET` | `/api/logs/decisions?page=1` | 分页查询 AI 决策思考、风控审计与执行结果日志 |
-| `GET` | `/api/reflections` | 查询 AI 平仓复盘经验库 |
-| `POST` | `/api/control/start` | 启动引擎（经 `RECONCILING` 进入 `RUNNING`） |
-| `POST` | `/api/control/pause` | 暂停开新仓（进入 `PAUSED_NO_NEW_ENTRIES`） |
-| `POST` | `/api/control/stop` | 停止调度器（不自动平仓，保留交易所端已有止损单） |
-| `POST` | `/api/control/kill-switch` | **紧急全平**：撤销全部挂单 + 市价全平所有持仓 + 停机（需前端二次确认参数） |
+| `GET` | `/healthz` | 无鉴权健康检查（供升级脚本与反代探测） |
+| `GET` | `/api/auth/status` | 查询初始化状态与登录态 |
+| `POST` | `/api/auth/setup` | 首次部署一次性设置管理员密码 |
+| `POST` | `/api/auth/login` / `/logout` | 密码登录（下发 JWT Cookie）与注销 |
+| `GET` | `/api/auth/me` | 校验当前会话 |
+| `GET` | `/api/dashboard/summary` | 引擎状态、模式、策略风格、本金、净值、`nav`、`twr_return_pct`、划转汇总、回撤、风险敞口与宏观态势 |
+| `GET` | `/api/equity/history?range=7d` | 净值快照序列（含 `nav`）与区间内出入金标记点 |
+| `GET` | `/api/positions/active` | 活跃持仓 + 绑定剧本 + 保护单 |
+| `GET` | `/api/positions/history?page=1` | 历史平仓明细与胜率/盈亏比/平均 R 统计 |
+| `GET` | `/api/orders/pending` | 未成交限价挂单与活跃条件单 |
+| `GET` | `/api/alerts` | 活跃及近期已触发价格唤醒闹钟 |
+| `GET` | `/api/logs/decisions?page=1` | AI 决策思考、风控审计与执行结果日志（含耗时与 Token 计数） |
+| `GET` | `/api/reflections` | 平仓复盘经验库 |
+| `POST` | `/api/control/start` / `pause` / `stop` | 启动（经对账）、暂停开新仓、优雅停止（排空在途任务） |
+| `POST` | `/api/control/kill-switch` | **紧急全平**（需 `confirm: "KILL"`） |
 | `POST` | `/api/control/reset-breaker` | 手动解除回撤熔断锁定 |
-| `POST` | `/api/control/manual-wake` | 手动立即唤醒 AI 执行一次盘面巡检与决策 |
-| `GET / PUT` | `/api/config` | 读取（脱敏）与热更新本金配额、复利/单利模式、白名单币种、风控参数、模型路由、API Keys、币安环境（`MAINNET`/`DEMO`）与 CCXT 专用代理（`proxy_url` / `clear_proxy`） |
-| `GET` | `/api/config/agy-status` | 探测本机 `agy` CLI 可执行文件、登录态与可用模型列表 |
-| `POST` | `/api/config/test-llm` | 一键测试指定角色（Chief / Helper）大模型连通性与结构化 JSON 输出 |
-| `POST` | `/api/config/test-binance` | 一键测试币安 `MAINNET`/`DEMO` 与 CCXT 代理连通性（可选校验 Key 鉴权与 USDT 可用余额） |
-| `POST` | `/api/config/switch-mode` | 在 `PAPER` 与 `LIVE` 之间切换（强制要求无未处理异常并重新执行启动对账） |
-| `POST` | `/api/paper/reset` | 模拟盘一键重置虚拟本金与账本（不影响 `LIVE` 资金账户） |
-| `GET` | `/api/capital/status` | 查询当前模式资金概览、NAV/TWR%、最大可提金额及实盘币安实时余额 |
+| `POST` | `/api/control/manual-wake` | 手动立即唤醒 AI 巡检 |
+| `GET / PUT` | `/api/config` | 脱敏读取与热更新配置（含 `strategy_style` / `apply_style_preset`、白名单、风控、LLM 路由、币安环境、专用代理；有交易/划转后锁定直改本金） |
+| `GET` | `/api/config/agy-status` | 探测本机 `agy` 路径、登录态与可用模型列表 |
+| `POST` | `/api/config/test-llm` | 一键测试指定角色 LLM 连通性与结构化 JSON 输出 |
+| `POST` | `/api/config/test-binance` | 一键测试币安 `MAINNET`/`DEMO` 与 CCXT 代理连通性 |
+| `POST` | `/api/config/switch-mode` | 在 `PAPER` / `LIVE` 间切换（排空在途任务，双模式资金账户互不覆盖） |
+| `POST` | `/api/paper/reset` | 模拟盘一键重置虚拟本金与账本（不影响 `LIVE`） |
+| `GET` | `/api/capital/status` | 资金概览、NAV/TWR%、最大可提金额及实盘币安实时钱包余额 |
 | `POST` | `/api/capital/transfer` | 登记手动入金/出金（含反向冲正，与 AI 决策锁互斥） |
-| `POST` | `/api/capital/sync-binance` | 立即从币安 `/fapi/v1/income` (`TRANSFER`) 幂等同步实盘 USDT 出入金 |
+| `POST` | `/api/capital/sync-binance` | 立即幂等同步币安 `TRANSFER` 划转流水 |
 | `POST` | `/api/capital/init-from-binance` | 实盘空账本一键对齐币安合约钱包余额并锚定同步水位 |
-| `GET` | `/api/capital/transfers?page=1` | 分页查询当前模式的资金划转流水 |
-| `POST` | `/api/database/reset` | 分层数据库重置（`LIVE_LEDGER` / `ALL_LEDGERS` / `FACTORY_RESET`，需 `confirm: "RESET"`，优雅停机等待在途任务后直接清理，无本地备份） |
-| `WS` | `/ws/stream` | 实时向前端推送：引擎状态、实时持仓浮盈亏、最新日志条目、风控告警（带 JWT 鉴权） |
+| `GET` | `/api/capital/transfers?page=1` | 分页查询资金划转流水 |
+| `POST` | `/api/database/reset` | 分层数据库重置（`LIVE_LEDGER` / `ALL_LEDGERS` / `FACTORY_RESET`） |
+| `WS` | `/ws/stream` | 实时推送 `decision_log`、`engine_state`、`alert`、`capital_transfer`（带 JWT 鉴权） |
 
-### 9.3 轻量级 Web 管理后台 5 个核心视图
+### 9.3 前端技术栈与 5 个核心视图
 
-严格遵循“**轻量数据后台、不做重型 K 线标图**”的定位，采用 React + Vite + Tailwind CSS + Lucide Icons 构建纯静态 SPA：
-1. **总览控制台**：引擎运行状态灯与快捷按钮（启动 / 暂停开新仓 / 停止 / 手动唤醒 / **红色紧急全平 Kill Switch**）；顶部核心 KPI 卡片（指派本金、当前净值、锁定利润、可用风控预算、今日/累计收益率、回撤与手续费/资费）；轻量 SVG 净值曲线。
-2. **持仓、挂单与剧本**：实时持仓表格（方向、杠杆、均价、标记价、当前止损、强平价、剩余风险 `R`、浮盈亏）；展开可查看 AI 撰写的**交易剧本与最新复核笔记**；下方展示未成交限价埋伏单及 AI 自设的价格唤醒闹钟。
-3. **AI 思考与风控审计日志流**：通过 WebSocket 实时滚动的时间线，直观展示每次唤醒的触发原因、耗时、Token 成本、`market_assessment`、`inner_monologue`（内心独白），以及每个动作在风控网关的徽章状态（`APPROVED` / `CLAMPED` / `REJECTED` 及具体拦截公式结果）。
-4. **历史战绩与复盘账本**：历史交易明细（胜率、盈亏比、平均 R 倍数、累计手续费与资金费率、最大回撤、MAE/MFE），与 AI 自动撰写的复盘经验卡片。
-5. **系统参数配置**：本金配额与复利/单利切换、交易模式（`PAPER` / `LIVE`）与币安环境（`MAINNET` / `DEMO`）切换、主流币白名单配置、硬风控数字表单、主脑/辅助脑模型路由与 API Key 安全录入、CCXT / 币安专用代理配置（HTTP / HTTPS / SOCKS5）、一键连通性测试（LLM / 币安）、修改登录密码。
+技术栈：**React 19 + Bun (`frontend/build.ts`) + 原生 CSS + Lucide Icons**，构建产物输出至 `frontend/dist/` 由 FastAPI 静态托管。
+1. **总览控制台**：状态灯与启停/暂停/手动唤醒/紧急全平按钮；本金卡片含 **`入金` / `出金` / `同步币安` / `对齐币安余额`** 弹窗；总净值卡片主展示 `TWR%` / `NAV`；纯 SVG 净值图支持切换 **`账户净值 (USDT)`**（阶梯本金虚线 + 出入金圆点）与 **`策略收益 (NAV)`**。
+2. **持仓与剧本**：活跃持仓、绑定的 `ActiveTradeThesis`、保护单、未成交限价单与价格闹钟。
+3. **AI 思考流**：WebSocket 实时滚动展示决策角色、状态、耗时、盘面判断、内心独白与 `APPROVED / CLAMPED / REJECTED` 审计徽章。
+4. **战绩与复盘**：胜率/盈亏比/平均 R、历史平仓明细、**资金划转流水表** 与 AI 复盘经验卡片。
+5. **系统配置**：模式切换、初始本金（产生交易/划转后自动锁定只读）、**保守 / 平衡 / 进取策略预设**与硬风控表单、主/副模型路由与 `agy` 状态探测、币安 `MAINNET / DEMO` 与专用代理配置、连通性测试、修改密码，以及底部 **「危险操作 · 数据库重置」** 卡片与二次确认弹窗。
 
 ---
 
-## 10. 工程目录结构、2核4G 部署运维清单与五阶段路线图
+## 10. 工程目录结构与跨平台部署运维规范
 
-### 10.1 推荐工程目录结构
+### 10.1 仓库目录结构
 
 ```text
-/root/trade-agent/
-├── docs/
-│   └── ARCHITECTURE.md               # 本文档
+trade-agent/
+├── .github/workflows/release.yml   # push main / v* 自动测试、Bun 构建并发布 Release 预编译包
+├── deploy/
+│   ├── install.sh                  # 免构建一键安装（支持 .venv / 系统 pip / systemd）
+│   ├── upgrade.sh                  # 优雅停机 -> SHA256 校验 -> 覆盖程序保留 data/ 与 .env -> 智能 pip 同步 -> 健康检查
+│   └── trade-agent.service         # systemd 单元模板（KillMode=process + TimeoutStopSec=infinity）
+├── docs/ARCHITECTURE.md            # 本文档（权威设计基线）
 ├── backend/
-│   ├── pyproject.toml                # 依赖管理 (fastapi, uvicorn, httpx, websockets, pydantic, cryptography, aiosqlite, numpy, ccxt, aiohttp-socks, socksio)
+│   ├── pyproject.toml              # Python >= 3.11 依赖清单
 │   ├── app/
-│   │   ├── main.py                   # FastAPI 入口、生命周期管理与静态前端托管
-│   │   ├── config.py                 # 环境变量与 Fernet 加解密工具
-│   │   ├── db/
-│   │   │   ├── database.py           # SQLite WAL 连接与建表迁移
-│   │   │   └── repositories.py       # 结构化 CRUD 仓储层
-│   │   ├── domain/
-│   │   │   ├── models.py             # 核心领域模型 (Decimal 金额/数量类型)
-│   │   │   ├── enums.py              # 状态机与动作枚举
-│   │   │   └── schemas.py            # AI 决策 JSON 输出 Pydantic 强校验模型
-│   │   ├── perception/
-│   │   │   ├── binance_ws.py         # Binance USDT-M 多流 WebSocket 订阅与重连
-│   │   │   ├── derivatives_poller.py # OI / Funding / 多空比 / 盘口深度轮询
-│   │   │   ├── indicators.py         # EMA / ATR / RSI / MACD / VWAP / VP / CVD 计算
-│   │   │   ├── context_builder.py    # 统一多币种压缩快照构造器
-│   │   │   └── news_macro_worker.py  # 异步快讯与宏观日历摘要器
-│   │   ├── scheduler/
-│   │   │   └── wakeup_scheduler.py   # 5 级优先队列、防抖冷却、Single-Flight 锁
-│   │   ├── cognitive/
-│   │   │   ├── llm_router.py         # 多模型路由适配器
-│   │   │   ├── prompts.py            # Chief Trader 与 Helper 系统提示词
-│   │   │   ├── trader_agent.py       # 主操盘手推理编排
-│   │   │   └── reflection_worker.py  # 异步平仓复盘日记生成与检索
-│   │   ├── risk/
-│   │   │   └── risk_engine.py        # Rule 0 ~ Rule 6 确定性硬风控引擎
-│   │   ├── execution/
-│   │   │   ├── broker.py             # IBroker 抽象接口
-│   │   │   ├── paper_broker.py       # 真实盘面本地模拟撮合引擎
-│   │   │   ├── binance_live_broker.py# Binance 实盘原子 Bracket 执行引擎（CCXT binanceusdm + algoOrder）
-│   │   │   ├── ccxt_utils.py         # 单模块按需导入 ccxt.async_support.binanceusdm 工厂与工具
-│   │   │   └── reconciler.py         # 启动及 60s 周期状态对账容灾
-│   │   └── api/
-│   │       ├── auth.py               # JWT + Argon2 + 登录限速
-│   │       ├── routes.py             # REST API 路由
-│   │       └── ws_hub.py             # 前端实时推送广播中心
-│   └── tests/                        # 单元测试 (重点覆盖风控数学公式与模拟撮合)
+│   │   ├── main.py                 # FastAPI 入口、单实例 flock、自动端口递增与静态托管
+│   │   ├── config.py               # 路径解析、SecretBox (Fernet)、Argon2 密码哈希
+│   │   ├── orchestrator.py         # TradingOrchestrator：状态机、Tick/异动驱动、出入金、划转同步与重置
+│   │   ├── domain/                 # enums.py / models.py (Decimal & 策略预设) / schemas.py
+│   │   ├── db/                     # database.py (10 表 DDL 与迁移) / repositories.py
+│   │   ├── risk/risk_engine.py     # Rule 0 ~ Rule 6、NAV 与出入金等比例缩放
+│   │   ├── perception/             # binance_ws.py / derivatives_poller.py / indicators.py / context_builder.py / news_macro_worker.py
+│   │   ├── scheduler/wakeup_scheduler.py
+│   │   ├── cognitive/              # llm_router.py / prompts.py / trader_agent.py / reflection_worker.py
+│   │   ├── execution/              # broker.py / paper_broker.py / binance_live_broker.py / ccxt_utils.py / reconciler.py
+│   │   └── api/                    # auth.py / routes.py / ws_hub.py
+│   └── tests/                      # 9 个测试文件（pytest 全量覆盖风控、撮合、恢复、划转、重置、部署）
 ├── frontend/
-│   ├── package.json
-│   ├── vite.config.ts
-│   └── src/
-│       ├── api/                      # Axios / WS 客户端
-│       ├── pages/                    # 5 个核心管理视图
-│       └── components/               # KPI 卡片、状态灯、日志时间线等轻量组件
-├── data/                             # 运行时数据目录 (trade_agent.db, 日志文件，加入 .gitignore)
-├── start.sh                          # 后台守护进程一键启动脚本（仅守护模式，端口自动递增）
-└── stop.sh                           # 阻塞优雅停止脚本（等待全部在途 AI / 网络任务完成再退出）
+│   ├── build.ts                    # Bun.build 打包脚本
+│   └── src/                        # App.tsx / api.ts / styles.css / components/EquityChart.tsx / pages/
+├── start.sh                        # 守护进程启动（自动识别 .venv，端口自动递增）
+├── stop.sh                         # 阻塞优雅停止（等待全部在途任务结束）
+├── .env.example                    # 可选环境变量模板
+├── AGENTS.md                       # AI 编码助手维护规范
+└── README.md                       # 用户快速上手与部署指南
 ```
 
-### 10.2 2核4G 云服务器部署运维清单
+### 10.2 环境变量速查表
 
-- **服务器地域选择**：确保云服务器公网 IP 位于 Binance Futures API 允许访问的地区（如东京 / 新加坡 / 香港之外合规区域，需提前实测 `curl https://fapi.binance.com/fapi/v1/ping` 返回 `{}`）。
-- **时钟严格同步**：必须启用 `chrony` 或 `systemd-timesyncd`，确保本地时间与 UTC 误差 `< 500ms`，杜绝 Binance `-1021 Timestamp for this request is outside of the recvWindow` 报错。
-- **数据备份**：SQLite 处于 WAL 模式，定时任务每日使用 `sqlite3 /data/trade_agent.db ".backup '/backup/trade_agent_YYYYMMDD.db'"` 执行热备份（切勿直接粗暴 `cp` 运行中的主库文件而忽略 `-wal`）。
-- **日志清理与 Swap**：为 `2C4G` 机器配置 `1~2 GB` Swap 作为极端安全垫；`ai_decision_logs` 与 `equity_snapshots` 默认保留 `90` 天明细（后台可调），保持单库文件体积长期 `< 200 MB`。
-- **上实盘前硬性验收**：至少先在 **`PAPER` 真实盘面模拟模式** 下连续稳定运行 `7~14` 天，核对：模拟成交价格合理性、资金费率扣除准确、止损触发果断、单日亏损冷却有效、Token 日均成本符合预期，最后再将小额本金（例如 `100~300 USDT`）切入 `LIVE` 验证实盘下单与对账闭环。
+所有环境变量均为可选（零配置 `.env` 亦可直接启动）：
 
-### 10.3 五阶段增量开发路线图
-
-| 阶段 | 核心交付物 | 完成验收标准 |
+| 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| **Phase 1：骨架、数据库与硬风控内核** | 项目工程初始化、SQLite WAL 建表、配置加解密、`RiskEngine` (Rule 0 ~ Rule 6) 完整实现 | `pytest` 100% 覆盖：本金复利/单利公式、以损定量、强平安全垫、反马丁拒绝、禁止移远止损、双重回撤熔断 |
-| **Phase 2：感知引擎与 `PaperBroker` 模拟撮合** | Binance WS 多流订阅与重连补全、衍生品轮询、多周期指标与压缩快照、`PaperBroker` 真实盘面撮合 | 实时打印 `BTC/ETH/SOL` 压缩快照（核验 Token `< 2,500`）；模拟市价/限价挂单、分批止盈、止损触发与资金费率结算精确无误 |
-| **Phase 3：认知大脑、唤醒调度与复盘闭环** | `LLMRouter`、`Chief Trader` 推理、5 级唤醒队列与 Single-Flight 锁、价格闹钟、异步宏观避险与平仓复盘日记 | `PAPER` 模式下完整自主跑通“唤醒 -> 思考 -> 风控 -> 模拟下单 -> 推保本损 -> 平仓 -> 自动复盘入库”闭环 |
-| **Phase 4：轻量级 Web 管理后台与部署脚本** | FastAPI 全量接口与 JWT 鉴权、WebSocket 实时流、React 5 个管理视图、`start.sh` / `stop.sh` 一键启停守护脚本 | 浏览器可安全登录配置模型与本金、实时围观净值与内心独白、验证 Kill Switch 与暂停/恢复指令，内存占用 `< 350 MB` |
-| **Phase 5：`BinanceLiveBroker` 实盘接入与容灾对账** | 币安实盘原子 Bracket 执行、`ta_` 幂等标识、`MARK_PRICE` 条件单、`StateReconciler` 60s 对账与手工平仓感知 | 使用极小资金实测：开仓挂止损、止损挂载失败回滚演练、改止损（先挂后撤）、重启恢复接管与手工平仓自动对账 |
+| `TRADE_AGENT_DATA_DIR` | `./data` | 数据目录（存放 `trade_agent.db`、`.master.key`、`.jwt.key`、`.server.lock`、`server.log`） |
+| `TRADE_AGENT_DB_PATH` | `<DATA_DIR>/trade_agent.db` | 显式覆盖 SQLite 文件路径 |
+| `TRADE_AGENT_FRONTEND_DIST` | `./frontend/dist` | 显式覆盖前端静态产物路径 |
+| `TRADE_AGENT_HOST` | `0.0.0.0` | 服务监听地址 |
+| `TRADE_AGENT_PORT` | `8000` | 起始监听端口（占用时自动向后递增） |
+| `TRADE_AGENT_MAX_PORT_TRIES` | `100` | 端口递增最大尝试次数 |
+| `TRADE_AGENT_OFFLINE` | `0` | 设为 `1` 时禁止连接币安 WS / REST 与外部 RSS（用于测试/离线调试） |
+| `MASTER_ENCRYPTION_KEY` | 自动生成 `.master.key` | Fernet 静态加密主密钥 |
+| `JWT_SECRET_KEY` | 自动生成 `.jwt.key` | Web 会话 JWT 签名密钥 |
+| `BINANCE_PROXY` | 空（直连） | 仅作用于 CCXT 与币安行情 WS 的代理兜底（WebUI 配置优先） |
+| `AGY_CLI_BIN` | 自动探测 | 显式指定本地 `agy` 可执行文件路径 |
+
+### 10.3 跨平台生产运维与实盘上线清单
+
+1. **发布与无损升级**：生产 Linux 节点优先采用 GitHub Release 预编译包 + `deploy/install.sh` / `deploy/upgrade.sh` + `systemd`（免在服务器装 Bun 或编译）。源码部署/macOS/WSL2 使用 `./start.sh` 与 `./stop.sh`。
+2. **网络地域与代理**：确认宿主机能访问 `https://fapi.binance.com/fapi/v1/ping` 返回 `{}`。若所在区域返回 HTTP `451`，在 WebUI 填写 HTTP / HTTPS / SOCKS5 代理并点「测试币安连通性」。
+3. **系统时钟同步**：开启 NTP（Linux 用 `chrony` 或 `systemd-timesyncd`，macOS/Windows 保持自动校时），与 UTC 误差 `< 500ms`，防止币安 `-1021` 报错。
+4. **SQLite 热备**：定期使用 `sqlite3 data/trade_agent.db ".backup '/backup/trade_agent_YYYYMMDD.db'"`（切勿运行中仅 `cp` 主库而忽略 `-wal`）；如需清空 Demo 预热账本再切主网，使用系统配置页的 **`仅重置实盘 (LIVE) 账本`**。
+5. **先验证后放量**：建议先在 `PAPER` 或 `LIVE (Demo)` 完成链路与策略预热；切入 `MAINNET` 后先以小额资金运行观察 **NAV (`TWR%`)** 与回撤曲线，确认稳定再通过出入金 / 币安同步逐步加金。
