@@ -87,6 +87,15 @@ backend/tests/
   test_agy_cli_provider.py       # agy_cli 免 Key 无头模式、旧参数回退与 test-llm 测试
   test_capital_transfers.py      # 出入金账本、NAV/TWR 零稀释、Rule 6 缩放、币安 TRANSFER 幂等同步与模式隔离
   test_database_reset.py         # 分层数据库重置（LIVE_LEDGER / ALL_LEDGERS / FACTORY_RESET）、优雅排空与持仓拦截
+  test_release_deploy.py         # Release 工作流、systemd 模板与 upgrade.sh 无损升级校验
+
+.github/workflows/
+  release.yml                    # push main / v* 自动跑 pytest、Bun 构建并发布 trade-agent-bundle.tar.gz
+
+deploy/
+  install.sh                     # 新 VPS 免构建一键安装（支持 .venv 与 systemd）
+  upgrade.sh                     # 优雅停机 -> SHA256 校验 -> 仅覆盖程序保留 data/ 与 .env -> 智能 pip 同步 -> 健康检查
+  trade-agent.service            # systemd 单元模板（KillMode=process + TimeoutStopSec=infinity）
 ```
 
 ---

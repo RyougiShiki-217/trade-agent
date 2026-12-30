@@ -11,7 +11,44 @@
 - **三层记忆与五级事件唤醒**：活跃交易剧本（`ActiveTradeThesis`）、价格埋伏闹钟（`PriceWatchAlert`）、平仓复盘日记（`TradeReflection` 含 MAE/MFE 与 R 倍数）；自适应心跳（持仓 `15m` / 空仓 `1H`）与 `Single-Flight` 并发锁。
 - **轻量 Web 管理后台**：密码登录（Argon2 + HttpOnly JWT Cookie）、Fernet 静态加密 API 密钥、实时日志流、2 步确认紧急全平 Kill Switch。
 
-## 快速启动（仅支持守护进程模式）
+## 免构建一键部署与升级（推荐 · GitHub Release + systemd）
+
+每次推送到 `main`（或打 `v*` 标签）时，GitHub Actions 会自动在云端运行 `pytest` 并使用 Bun 预编译前端，将完整运行包 `trade-agent-bundle.tar.gz` 发布到 **GitHub Releases**。**服务器上无需安装 Git、Bun 或进行前端编译。**
+
+### 新 VPS 一键安装（默认安装到 `/opt/trade-agent` 并配置 `systemd` 开机自启）
+
+```bash
+# 确保服务器已安装 Python >= 3.11、python3-venv、curl、tar 与 chrony 时间同步
+sudo apt update && sudo apt install -y python3 python3-venv curl tar chrony
+sudo systemctl enable --now chrony
+
+# 公开仓库一键安装：
+curl -fsSL https://raw.githubusercontent.com/RyougiShiki-217/trade-agent/main/deploy/install.sh | bash
+
+# 私有仓库安装（先设置只读 Token，需 repo 权限）：
+# export GITHUB_TOKEN=ghp_xxxxxxxx
+# curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+#   https://raw.githubusercontent.com/RyougiShiki-217/trade-agent/main/deploy/install.sh | bash
+```
+
+> 可选环境变量：`INSTALL_DIR=/root/trade-agent`（自定义目录）、`USE_VENV=0`（改用系统 pip 安装）、`USE_SYSTEMD=0`（仅用 `start.sh` 守护启动不装 systemd）。
+
+### 日常一键升级与版本回滚（自动保留 `data/` 与 `.env`）
+
+```bash
+# 升级到最新 Release（自动优雅停机等待在途 AI 任务 -> 校验 SHA256 -> 仅更新程序文件 -> 依赖变更才跑 pip -> 重启健康检查）
+/opt/trade-agent/deploy/upgrade.sh
+
+# 回滚到指定历史标签
+/opt/trade-agent/deploy/upgrade.sh v0.1.0
+
+# systemd 常用管理命令
+systemctl status trade-agent
+systemctl restart trade-agent     # TimeoutStopSec=infinity，优雅等待在途 AI/网络任务结束
+journalctl -u trade-agent -f
+```
+
+## 源码快速启动（本地开发 / 守护进程模式）
 
 ```bash
 # 一键后台守护启动（无需预先配置管理员密码或 .env，缺少前端 dist 会自动构建，8000 被占用自动递增，日志写入 data/server.log）
