@@ -259,6 +259,7 @@ STRATEGY_STYLE_PRESETS: dict[StrategyStyle, dict[str, Any]] = {
 def get_strategy_preset(
     style: StrategyStyle | str,
     base_risk: RiskParams | None = None,
+    base_capital_mode: CapitalMode = CapitalMode.COMPOUND,
 ) -> tuple[CapitalMode, RiskParams]:
     """Return recommended (capital_mode, risk_params) merged onto `base_risk` preserving fees/slippage."""
     resolved = (
@@ -266,6 +267,8 @@ def get_strategy_preset(
         if isinstance(style, StrategyStyle)
         else StrategyStyle(str(style).upper().strip())
     )
+    if resolved == StrategyStyle.CUSTOM:
+        return base_capital_mode, base_risk or RiskParams()
     preset = STRATEGY_STYLE_PRESETS[resolved]
     merged = (base_risk or RiskParams()).to_dict()
     merged.update(preset["risk_params"])
@@ -395,6 +398,7 @@ class SystemConfig:
     proxy_url_enc: str | None = None
     last_funding_slot: str | None = None
     strategy_style: StrategyStyle = StrategyStyle.BALANCED
+    custom_strategy_prompt: str = ""
 
 
 @dataclass

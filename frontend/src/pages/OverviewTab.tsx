@@ -99,14 +99,18 @@ export function OverviewTab({
                   ? "badge-green"
                   : summary.strategy_style === "AGGRESSIVE"
                     ? "badge-amber"
-                    : "badge-blue"
+                    : summary.strategy_style === "CUSTOM"
+                      ? "badge-purple"
+                      : "badge-blue"
               }`}
             >
               {summary.strategy_style === "CONSERVATIVE"
                 ? "保守风格"
                 : summary.strategy_style === "AGGRESSIVE"
                   ? "进取风格"
-                  : "平衡风格"}
+                  : summary.strategy_style === "CUSTOM"
+                    ? "自定义风格"
+                    : "平衡风格"}
             </span>
             <span className={`badge ${summary.ws_connected ? "badge-green" : "badge-dim"}`}>
               {summary.offline_mode ? "离线模式" : summary.ws_connected ? "WS 行情正常" : "WS 未连接"}

@@ -54,10 +54,18 @@ STRATEGY_STYLE_DIRECTIVES: dict[StrategyStyle, str] = {
         "- Target typical `risk_pct` of `1.5~3.0` (strictly within `capital_and_risk.max_single_risk_pct`) whenever net R:R meets `capital_and_risk.min_rr_ratio` (baseline `1.2`).\n"
         "- Give winning trades room to breathe before tightening stops (consider breakeven around `+1.2R~1.5R` and trailing behind meaningful swings). Still obey every hard stop-loss, zero losing add-on, and anti-black-swan rule."
     ),
+    StrategyStyle.CUSTOM: (
+        "### Active Strategy Style: CUSTOM (User-Defined Parameters & Notes)\n"
+        "- Operate without a fixed preset bias. Strictly align entries, sizing, leverage, concurrency, and reward-to-risk with the user-configured values in `capital_and_risk` (`max_single_risk_pct`, `min_rr_ratio`, `max_leverage`, `max_concurrent_positions`) and any custom strategy notes appended below.\n"
+        "- Never violate any Core Trading Mandate or deterministic RiskEngine rule (mandatory `stop_loss`, zero losing add-ons, no stop-loss widening, liquidation buffer, and drawdown limits)."
+    ),
 }
 
 
-def build_chief_trader_system_prompt(style: StrategyStyle | str = StrategyStyle.BALANCED) -> str:
+def build_chief_trader_system_prompt(
+    style: StrategyStyle | str = StrategyStyle.BALANCED,
+    custom_prompt: str = "",
+) -> str:
     try:
         resolved = (
             style
@@ -66,7 +74,14 @@ def build_chief_trader_system_prompt(style: StrategyStyle | str = StrategyStyle.
         )
     except ValueError:
         resolved = StrategyStyle.BALANCED
-    return f"{CHIEF_TRADER_SYSTEM_PROMPT.rstrip()}\n\n{STRATEGY_STYLE_DIRECTIVES[resolved]}\n"
+    prompt = f"{CHIEF_TRADER_SYSTEM_PROMPT.rstrip()}\n\n{STRATEGY_STYLE_DIRECTIVES[resolved]}"
+    cleaned_custom = (custom_prompt or "").strip()
+    if resolved == StrategyStyle.CUSTOM and cleaned_custom:
+        prompt += (
+            "\n\n### User Custom Strategy Notes (Strictly Subject to Hard Risk Limits)\n"
+            f"{cleaned_custom}"
+        )
+    return f"{prompt}\n"
 
 HELPER_NEWS_SYSTEM_PROMPT = """You are a crypto derivatives risk intelligence analyst. Review the provided headlines and, if web search (`search_web`) is available, run at most 1-2 targeted queries covering:
 1. Breaking crypto, exchange, regulatory, exploit, or outage news for the tracked assets within the last few hours.

@@ -212,7 +212,7 @@ class TraderAgent:
 
         llm_res = await self.llm_router.invoke_structured(
             cfg.llm_config.chief,
-            build_chief_trader_system_prompt(cfg.strategy_style),
+            build_chief_trader_system_prompt(cfg.strategy_style, cfg.custom_strategy_prompt),
             json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
             TraderDecisionOutput,
             temperature=0.2,

@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS system_config (
     execution_mode TEXT NOT NULL DEFAULT 'PAPER',
     capital_mode TEXT NOT NULL DEFAULT 'COMPOUND',
     strategy_style TEXT NOT NULL DEFAULT 'BALANCED',
+    custom_strategy_prompt TEXT NOT NULL DEFAULT '',
     initial_principal_usdt REAL NOT NULL DEFAULT 1000.0,
     whitelist_symbols_json TEXT NOT NULL DEFAULT '["BTCUSDT","ETHUSDT","SOLUSDT"]',
     risk_params_json TEXT NOT NULL,
@@ -277,6 +278,10 @@ class Database:
         if "strategy_style" not in cols:
             await self.conn.execute(
                 "ALTER TABLE system_config ADD COLUMN strategy_style TEXT NOT NULL DEFAULT 'BALANCED';"
+            )
+        if "custom_strategy_prompt" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE system_config ADD COLUMN custom_strategy_prompt TEXT NOT NULL DEFAULT '';"
             )
 
         cur_ord = await self.conn.execute("PRAGMA table_info(orders);")

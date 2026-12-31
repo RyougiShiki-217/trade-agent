@@ -69,6 +69,11 @@ class Repository:
             strategy_style = StrategyStyle(raw_style)
         except ValueError:
             strategy_style = StrategyStyle.BALANCED
+        custom_strategy_prompt = (
+            str(row["custom_strategy_prompt"] or "")
+            if "custom_strategy_prompt" in row.keys()
+            else ""
+        )
         return SystemConfig(
             engine_state=EngineState(row["engine_state"]),
             execution_mode=ExecutionMode(row["execution_mode"]),
@@ -89,6 +94,7 @@ class Repository:
             proxy_url_enc=row["proxy_url_enc"],
             last_funding_slot=row["last_funding_slot"],
             strategy_style=strategy_style,
+            custom_strategy_prompt=custom_strategy_prompt,
         )
 
     async def update_config(self, **fields: Any) -> SystemConfig:
@@ -97,6 +103,7 @@ class Repository:
             "execution_mode": lambda v: v.value if isinstance(v, ExecutionMode) else v,
             "capital_mode": lambda v: v.value if isinstance(v, CapitalMode) else v,
             "strategy_style": lambda v: v.value if isinstance(v, StrategyStyle) else str(v).upper(),
+            "custom_strategy_prompt": lambda v: str(v or ""),
             "initial_principal_usdt": lambda v: float(D(v)),
             "whitelist_symbols": lambda v: json.dumps([s.upper().strip() for s in v]),
             "risk_params": lambda v: json.dumps(v.to_dict() if isinstance(v, RiskParams) else v),

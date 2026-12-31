@@ -201,6 +201,7 @@ stateDiagram-v2
 | **`CONSERVATIVE`**（保守） | `SIMPLE` | `6x` | `1.0%` | `2.5%` | `1` | `0.40%` | `25% / 50%` | `3.0% / 18h` | `12.0%` | `2.0` | 严控回撤优先；须 4H+1H 严格共振，宏观非 `NORMAL` 观望 |
 | **`BALANCED`**（平衡，默认） | `COMPOUND` | `15x` | `2.0%` | `5.0%` | `2` | `0.30%` | `40% / 80%` | `6.0% / 12h` | `25.0%` | `1.5` | 机构波段默认档；顺大势回踩确认，平衡频率与盈亏比 |
 | **`AGGRESSIVE`**（进取） | `COMPOUND` | `20x` | `3.0%` | `8.0%` | `3` | `0.25%` | `55% / 90%` | `9.0% / 8h` | `35.0%` | `1.2` | 趋势延续 + 区间极值/动量突破，积极使用限价埋伏单 |
+| **`CUSTOM`**（自定义） | 不覆盖 | 用户自定 | 用户自定 | 用户自定 | 用户自定 | 用户自定 | 用户自定 | 用户自定 | 用户自定 | 用户自定 | 自由组合参数并支持可选 `custom_strategy_prompt`（≤2000 字，仍受硬风控约束） |
 
 > 所有预设均保持 `allow_pyramiding = False`（默认关闭顺势加仓）并保留用户自定义的手续费与滑点设置。
 
@@ -353,7 +354,8 @@ CREATE TABLE IF NOT EXISTS system_config (
     engine_state TEXT NOT NULL DEFAULT 'STOPPED',
     execution_mode TEXT NOT NULL DEFAULT 'PAPER',          -- 'PAPER' | 'LIVE'
     capital_mode TEXT NOT NULL DEFAULT 'COMPOUND',         -- 'COMPOUND' | 'SIMPLE'
-    strategy_style TEXT NOT NULL DEFAULT 'BALANCED',       -- 'CONSERVATIVE' | 'BALANCED' | 'AGGRESSIVE'
+    strategy_style TEXT NOT NULL DEFAULT 'BALANCED',       -- 'CONSERVATIVE' | 'BALANCED' | 'AGGRESSIVE' | 'CUSTOM'
+    custom_strategy_prompt TEXT NOT NULL DEFAULT '',       -- 可选自定义策略补充指令（CUSTOM 模式下注入）
     initial_principal_usdt REAL NOT NULL DEFAULT 1000.0,
     whitelist_symbols_json TEXT NOT NULL DEFAULT '["BTCUSDT","ETHUSDT","SOLUSDT"]',
     risk_params_json TEXT NOT NULL,
@@ -607,7 +609,7 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 | `POST` | `/api/control/reset-breaker` | 手动解除回撤熔断锁定 |
 | `POST` | `/api/control/manual-wake` | 手动立即唤醒 AI 巡检 |
 | `GET / PUT` | `/api/config` | 脱敏读取与热更新配置（含 `strategy_style` / `apply_style_preset`、白名单、风控、LLM 路由、币安环境、专用代理；有交易/划转后锁定直改本金） |
-| `GET` | `/api/config/agy-status` | 探测本机 `agy` 路径、登录态与可用模型列表 |
+| `GET` | `/api/config/agy-status` | 探测本机 `agy` 安装路径与可用模型列表 |
 | `POST` | `/api/config/test-llm` | 一键测试指定角色 LLM 连通性与结构化 JSON 输出 |
 | `POST` | `/api/config/test-binance` | 一键测试币安 `MAINNET`/`DEMO` 与 CCXT 代理连通性 |
 | `POST` | `/api/config/switch-mode` | 在 `PAPER` / `LIVE` 间切换（排空在途任务，双模式资金账户互不覆盖） |

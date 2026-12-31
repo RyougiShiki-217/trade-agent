@@ -26,7 +26,6 @@ from app.cognitive.llm_router import (
     AGY_DEFAULT_MODELS,
     list_agy_models,
     resolve_agy_binary,
-    resolve_agy_home,
 )
 from app.config import SecretBox, hash_password
 from app.domain.enums import (
@@ -561,15 +560,13 @@ def _serialize_config_masked(
     chief_agy = resolve_agy_binary(chief.base_url) if chief.is_keyless else None
     default_agy = resolve_agy_binary(None)
     resolved_agy = chief_agy or default_agy
-    agy_auth_ready = bool(
-        resolved_agy and (Path(resolve_agy_home(resolved_agy)) / ".gemini" / "antigravity-cli").exists()
-    )
     return {
         "engine_state": cfg.engine_state.value,
         "execution_mode": cfg.execution_mode.value,
         "binance_env": cfg.binance_env.value,
         "capital_mode": cfg.capital_mode.value,
         "strategy_style": cfg.strategy_style.value,
+        "custom_strategy_prompt": cfg.custom_strategy_prompt,
         "strategy_presets": serialize_strategy_presets(),
         "initial_principal_usdt": float(cfg.initial_principal_usdt),
         "has_ledger_activity": has_ledger_activity,
@@ -577,7 +574,6 @@ def _serialize_config_masked(
         "risk_params": cfg.risk_params.to_dict(),
         "agy_cli_detected": bool(resolved_agy),
         "agy_cli_path": resolved_agy,
-        "agy_auth_ready": agy_auth_ready,
         "llm_config": {
             "chief": {
                 "provider": chief.provider,
@@ -615,14 +611,10 @@ async def agy_status(
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     resolved = resolve_agy_binary(path)
-    auth_ready = bool(
-        resolved and (Path(resolve_agy_home(resolved)) / ".gemini" / "antigravity-cli").exists()
-    )
     models = await list_agy_models(path, force_refresh=refresh) if resolved else AGY_DEFAULT_MODELS
     return {
         "detected": bool(resolved),
         "path": resolved,
-        "auth_ready": auth_ready,
         "models": models,
     }
 
@@ -645,6 +637,7 @@ class LLMSlotUpdate(BaseModel):
 class ConfigUpdateBody(BaseModel):
     capital_mode: str | None = None
     strategy_style: str | None = None
+    custom_strategy_prompt: str | None = Field(default=None, max_length=2000)
     apply_style_preset: bool = False
     initial_principal_usdt: float | None = Field(default=None, gt=0)
     whitelist_symbols: list[str] | None = None
@@ -676,10 +669,13 @@ async def update_config(
             raise HTTPException(status_code=400, detail="不支持的策略风格预设")
         updates["strategy_style"] = target_style
 
-    if body.apply_style_preset:
+    if body.apply_style_preset and target_style != StrategyStyle.CUSTOM:
         preset_cap, preset_risk = get_strategy_preset(target_style, cfg.risk_params)
         updates["capital_mode"] = preset_cap
         updates["risk_params"] = preset_risk
+
+    if body.custom_strategy_prompt is not None:
+        updates["custom_strategy_prompt"] = body.custom_strategy_prompt.strip()
 
     if body.capital_mode is not None:
         updates["capital_mode"] = CapitalMode(body.capital_mode)

@@ -237,6 +237,7 @@ print(json.dumps({
         assert cfg["llm_config"]["chief"]["is_configured"] is True
         assert cfg["agy_cli_detected"] is True
         assert cfg["agy_cli_path"] == str(mock_agy)
+        assert "agy_auth_ready" not in cfg
 
         r_ping = client.post("/api/config/test-llm", json={"role": "chief"})
         assert r_ping.status_code == 200
@@ -287,6 +288,7 @@ print('{"status":"SUCCESS","structured_output":{"ok":true,"reply":"ok"}}')
         data = r.json()
         assert data["detected"] is True
         assert data["path"] == str(fake_agy)
+        assert "auth_ready" not in data
         model_ids = [m["id"] for m in data["models"]]
         assert "gemini-4-carbon-high" in model_ids
         assert "gemini-4-hydrogen-low" in model_ids

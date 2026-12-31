@@ -31,6 +31,7 @@ class StrategyStyle(str, Enum):
     CONSERVATIVE = "CONSERVATIVE"
     BALANCED = "BALANCED"
     AGGRESSIVE = "AGGRESSIVE"
+    CUSTOM = "CUSTOM"
 
 
 class Side(str, Enum):

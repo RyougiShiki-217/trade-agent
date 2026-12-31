@@ -175,26 +175,6 @@ def resolve_agy_binary(configured_path: str | None = None) -> str | None:
     return None
 
 
-def resolve_agy_home(agy_bin: str | None = None) -> str:
-    """Return a valid HOME directory containing `.gemini` for headless `agy` execution."""
-    env_home = os.environ.get("HOME", "").strip()
-    if env_home and env_home != "/" and (Path(env_home) / ".gemini").exists():
-        return env_home
-    if agy_bin:
-        p = Path(agy_bin).resolve()
-        # Handle <home>/.local/bin/agy
-        if len(p.parents) >= 3 and p.parents[1].name == "bin" and p.parents[2].name == ".local":
-            inferred = p.parents[3] if len(p.parents) >= 4 else p.parents[2]
-            if (inferred / ".gemini").exists():
-                return str(inferred)
-    real_home = _real_user_home()
-    if (real_home / ".gemini").exists():
-        return str(real_home)
-    if Path("/root/.gemini").exists():
-        return "/root"
-    return str(real_home)
-
-
 _AGY_MODELS_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
 _AGY_MODELS_CACHE_TTL_SEC = 300.0
 
@@ -212,7 +192,8 @@ async def list_agy_models(
         if time.monotonic() - ts < _AGY_MODELS_CACHE_TTL_SEC:
             return list(cached)
     env = os.environ.copy()
-    env["HOME"] = resolve_agy_home(agy_bin)
+    if not env.get("HOME") or env.get("HOME") == "/":
+        env["HOME"] = str(_real_user_home())
     env["PATH"] = f"{Path(agy_bin).parent}{os.pathsep}{env.get('PATH', '')}"
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -503,7 +484,7 @@ class LLMRouter:
         agy_bin = resolve_agy_binary(slot.base_url)
         if not agy_bin:
             raise RuntimeError(
-                "未在本机找到 agy 命令，请确认已安装并登录 Antigravity CLI，或在配置页填写 agy 可执行文件绝对路径"
+                "未在本机找到 agy 命令，请确认已安装 Antigravity CLI，或在配置页填写 agy 可执行文件绝对路径"
             )
 
         if enable_web_search:
@@ -528,7 +509,8 @@ class LLMRouter:
 
         env = os.environ.copy()
         env["AGY_CLI_NONINTERACTIVE_HEADLESS"] = "true"
-        env["HOME"] = resolve_agy_home(agy_bin)
+        if not env.get("HOME") or env.get("HOME") == "/":
+            env["HOME"] = str(_real_user_home())
         env["PATH"] = f"{Path(agy_bin).parent}{os.pathsep}{env.get('PATH', '')}"
         timeout = max(timeout_sec if timeout_sec is not None else self.timeout_sec, 120.0)
         model_arg = normalize_agy_model(slot.model)

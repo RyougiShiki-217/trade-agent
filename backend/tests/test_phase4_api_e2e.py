@@ -701,7 +701,9 @@ async def test_strategy_style_presets_migration_and_api_switching(tmp_path: Path
     await db.connect()
     try:
         repo = Repository(db)
-        assert (await repo.get_config()).strategy_style == StrategyStyle.BALANCED
+        cfg = await repo.get_config()
+        assert cfg.strategy_style == StrategyStyle.BALANCED
+        assert cfg.custom_strategy_prompt == ""
     finally:
         await db.close()
 
@@ -758,3 +760,40 @@ async def test_strategy_style_presets_migration_and_api_switching(tmp_path: Path
         assert a_cfg["risk_params"]["max_concurrent_positions"] == 3
         assert a_cfg["risk_params"]["maker_fee"] == 0.0001
         assert a_cfg["risk_params"]["slippage_bps"] == 4.5
+
+        # Switch to CUSTOM with custom params & strategy notes; apply_style_preset=True must NOT overwrite them
+        r_custom = client.put(
+            "/api/config",
+            json={
+                "strategy_style": "CUSTOM",
+                "apply_style_preset": True,
+                "capital_mode": "SIMPLE",
+                "custom_strategy_prompt": "Only take 4H pullback retests near POC.",
+                "risk_params": {
+                    "max_leverage": 8,
+                    "single_risk_pct": 1.25,
+                    "max_symbol_margin_pct": 30.0,
+                    "max_total_margin_pct": 60.0,
+                },
+            },
+        )
+        assert r_custom.status_code == 200
+        cu_cfg = r_custom.json()
+        assert cu_cfg["strategy_style"] == "CUSTOM"
+        assert cu_cfg["capital_mode"] == CapitalMode.SIMPLE.value
+        assert cu_cfg["custom_strategy_prompt"] == "Only take 4H pullback retests near POC."
+        assert cu_cfg["risk_params"]["max_leverage"] == 8
+        assert cu_cfg["risk_params"]["single_risk_pct"] == 1.25
+        assert cu_cfg["risk_params"]["max_symbol_margin_pct"] == 30.0
+        assert cu_cfg["risk_params"]["max_total_margin_pct"] == 60.0
+        assert cu_cfg["risk_params"]["maker_fee"] == 0.0001
+        assert client.get("/api/dashboard/summary").json()["strategy_style"] == "CUSTOM"
+
+        # Switching to CUSTOM again with apply_style_preset=True preserves existing custom settings
+        r_custom_keep = client.put(
+            "/api/config",
+            json={"strategy_style": "CUSTOM", "apply_style_preset": True},
+        )
+        assert r_custom_keep.status_code == 200
+        assert r_custom_keep.json()["capital_mode"] == CapitalMode.SIMPLE.value
+        assert r_custom_keep.json()["risk_params"]["max_leverage"] == 8

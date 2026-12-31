@@ -519,6 +519,10 @@ def test_all_llm_prompts_are_pure_english() -> None:
     assert "CONSERVATIVE" in build_chief_trader_system_prompt(StrategyStyle.CONSERVATIVE)
     assert "BALANCED" in build_chief_trader_system_prompt(StrategyStyle.BALANCED)
     assert "AGGRESSIVE" in build_chief_trader_system_prompt(StrategyStyle.AGGRESSIVE)
+    assert "CUSTOM" in build_chief_trader_system_prompt(StrategyStyle.CUSTOM)
+    custom_note = "Favor 4H breakout retests and avoid low-volume chop."
+    assert custom_note in build_chief_trader_system_prompt(StrategyStyle.CUSTOM, custom_note)
+    assert custom_note not in build_chief_trader_system_prompt(StrategyStyle.BALANCED, custom_note)
 
 
 @pytest.mark.asyncio

@@ -28,8 +28,10 @@ const DEFAULT_AGY_MODELS: { id: string; label: string }[] = [
   { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)" },
 ];
 
+type StrategyStyleId = "CONSERVATIVE" | "BALANCED" | "AGGRESSIVE" | "CUSTOM";
+
 const STYLE_PRESET_META: {
-  id: "CONSERVATIVE" | "BALANCED" | "AGGRESSIVE";
+  id: StrategyStyleId;
   label: string;
   desc: string;
 }[] = [
@@ -48,6 +50,11 @@ const STYLE_PRESET_META: {
     label: "进取 AGGRESSIVE",
     desc: "主动捕捉高胜率机会：趋势延续 + 区间极值/突破 + 积极挂限价单，单笔风险 3.0% / 最高 20x / R:R ≥ 1.2 / 最多 3 仓。",
   },
+  {
+    id: "CUSTOM",
+    label: "自定义 CUSTOM",
+    desc: "自由组合收益模式、全部硬风控参数与可选 AI 策略补充指令；手动修改下方参数也会自动切换为自定义。",
+  },
 ];
 
 export function SettingsTab({
@@ -61,8 +68,11 @@ export function SettingsTab({
 }) {
   const [principal, setPrincipal] = useState(String(config.initial_principal_usdt));
   const [capitalMode, setCapitalMode] = useState(config.capital_mode);
-  const [strategyStyle, setStrategyStyle] = useState<"CONSERVATIVE" | "BALANCED" | "AGGRESSIVE">(
+  const [strategyStyle, setStrategyStyle] = useState<StrategyStyleId>(
     config.strategy_style || "BALANCED"
+  );
+  const [customStrategyPrompt, setCustomStrategyPrompt] = useState<string>(
+    config.custom_strategy_prompt || ""
   );
   const [whitelist, setWhitelist] = useState((config.whitelist_symbols || []).join(", "));
   const [risk, setRisk] = useState<any>({ ...config.risk_params });
@@ -94,12 +104,10 @@ export function SettingsTab({
   const [agyStatus, setAgyStatus] = useState<{
     detected: boolean;
     path: string | null;
-    auth_ready: boolean;
     models: { id: string; label: string }[];
   }>({
     detected: Boolean(config.agy_cli_detected),
     path: config.agy_cli_path || null,
-    auth_ready: Boolean(config.agy_auth_ready),
     models: [],
   });
 
@@ -200,6 +208,7 @@ export function SettingsTab({
     setPrincipal(String(config.initial_principal_usdt));
     setCapitalMode(config.capital_mode);
     setStrategyStyle(config.strategy_style || "BALANCED");
+    setCustomStrategyPrompt(config.custom_strategy_prompt || "");
     setWhitelist((config.whitelist_symbols || []).join(", "));
     setRisk({ ...config.risk_params });
     setChief({ ...config.llm_config.chief, api_key: "" });
@@ -218,6 +227,7 @@ export function SettingsTab({
         body: JSON.stringify({
           capital_mode: capitalMode,
           strategy_style: strategyStyle,
+          custom_strategy_prompt: customStrategyPrompt,
           ...(config.execution_mode === "PAPER" && !config.has_ledger_activity
             ? { initial_principal_usdt: Number(principal) }
             : {}),
@@ -358,8 +368,13 @@ export function SettingsTab({
     }
   };
 
-  const applyStrategyPreset = (styleId: "CONSERVATIVE" | "BALANCED" | "AGGRESSIVE") => {
+  const applyStrategyPreset = (styleId: StrategyStyleId) => {
     setStrategyStyle(styleId);
+    setDirty(true);
+    if (styleId === "CUSTOM") {
+      onToast("已切换为「自定义 CUSTOM」模式，请按需调整下方参数及可选 AI 策略补充指令后保存");
+      return;
+    }
     const preset = config.strategy_presets?.[styleId];
     if (preset) {
       if (preset.capital_mode) {
@@ -369,7 +384,6 @@ export function SettingsTab({
         setRisk((prev: any) => ({ ...prev, ...preset.risk_params }));
       }
     }
-    setDirty(true);
     const meta = STYLE_PRESET_META.find((m) => m.id === styleId);
     onToast(`已套用「${meta?.label || styleId}」预设参数，可继续微调后点击保存`);
   };
@@ -517,7 +531,14 @@ export function SettingsTab({
           </div>
           <div className="field">
             <label>收益管理模式</label>
-            <select value={capitalMode} onChange={(e) => { setCapitalMode(e.target.value); setDirty(true); }}>
+            <select
+              value={capitalMode}
+              onChange={(e) => {
+                setCapitalMode(e.target.value);
+                if (strategyStyle !== "CUSTOM") setStrategyStyle("CUSTOM");
+                setDirty(true);
+              }}
+            >
               <option value="COMPOUND">自动复利 (COMPOUND)</option>
               <option value="SIMPLE">单利锁利 (SIMPLE)</option>
             </select>
@@ -557,6 +578,8 @@ export function SettingsTab({
             ["portfolio_risk_pct", "组合总风险敞口 (%)"],
             ["max_concurrent_positions", "最大并发持仓币种"],
             ["min_sl_pct", "最小止损距离 (%)"],
+            ["max_symbol_margin_pct", "单币保证金上限 (%)"],
+            ["max_total_margin_pct", "总保证金上限 (%)"],
             ["daily_dd_pct", "单日亏损冷却阈值 (%)"],
             ["cooldown_hours", "单日冷却时长 (h)"],
             ["max_dd_pct", "总高点熔断阈值 (%)"],
@@ -569,11 +592,43 @@ export function SettingsTab({
                 type="number"
                 step="any"
                 value={risk[k]}
-                onChange={(e) => { setRisk({ ...risk, [k]: Number(e.target.value) }); setDirty(true); }}
+                onChange={(e) => {
+                  setRisk({ ...risk, [k]: Number(e.target.value) });
+                  if (k !== "slippage_bps" && strategyStyle !== "CUSTOM") {
+                    setStrategyStyle("CUSTOM");
+                  }
+                  setDirty(true);
+                }}
               />
             </div>
           ))}
         </div>
+        {strategyStyle === "CUSTOM" && (
+          <div className="field" style={{ marginTop: 12 }}>
+            <label>自定义 AI 策略补充指令（可选，最多 2000 字，仅在 CUSTOM 模式下生效）</label>
+            <textarea
+              rows={4}
+              maxLength={2000}
+              value={customStrategyPrompt}
+              onChange={(e) => {
+                setCustomStrategyPrompt(e.target.value);
+                setDirty(true);
+              }}
+              placeholder="例如：Prefer 4H pullback entries near VAL/POC; avoid trading right before FOMC; move stop-loss to breakeven at +1.0R.（推荐使用英文；无法绕过确定性硬风控规则）"
+              style={{
+                width: "100%",
+                background: "var(--bg)",
+                color: "var(--text)",
+                border: "1px solid var(--border)",
+                borderRadius: 8,
+                padding: "8px 10px",
+                fontFamily: "inherit",
+                fontSize: 13,
+                resize: "vertical",
+              }}
+            />
+          </div>
+        )}
       </div>
 
       <div className="card">
@@ -583,7 +638,6 @@ export function SettingsTab({
             {agyStatus.detected ? (
               <span className="badge badge-green">
                 已检测到本机 agy: {agyStatus.path}
-                {agyStatus.auth_ready ? " (已登录)" : " (请先在终端执行 agy login)"}
               </span>
             ) : (
               <span className="badge badge-amber">
@@ -634,7 +688,7 @@ export function SettingsTab({
               <>
                 <label>认证方式</label>
                 <div className="mono" style={{ padding: "8px 10px", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-dim)", fontSize: 12 }}>
-                  免 API Key（复用本机 agy 登录态）
+                  本地 CLI 调用（免 API Key）
                 </div>
               </>
             ) : (
@@ -680,7 +734,7 @@ export function SettingsTab({
               <>
                 <label>认证方式</label>
                 <div className="mono" style={{ padding: "8px 10px", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-dim)", fontSize: 12 }}>
-                  免 API Key（复用本机 agy 登录态）
+                  本地 CLI 调用（免 API Key）
                 </div>
               </>
             ) : (
