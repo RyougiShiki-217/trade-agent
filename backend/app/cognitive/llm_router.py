@@ -38,6 +38,29 @@ class LLMCallResult(Generic[T]):
     error: str | None = None
 
 
+_AGY_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
+_AGY_CONV_ID_KEYS = ("conversation_id", "conversationId", "session_id", "sessionId")
+
+
+def _extract_agy_conversation_id(raw_text: str) -> str | None:
+    """Extract a validated conversation/session ID from `agy --output-format json` stdout."""
+    if not raw_text:
+        return None
+    try:
+        data = json.loads(raw_text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in _AGY_CONV_ID_KEYS:
+        val = data.get(key)
+        if isinstance(val, str):
+            cid = val.strip()
+            if _AGY_CONV_ID_RE.match(cid):
+                return cid
+    return None
+
+
 def _extract_json_text(raw: str) -> str:
     text = raw.strip()
     if text.startswith("```"):
@@ -472,6 +495,47 @@ class LLMRouter:
             stderr_b.decode("utf-8", errors="replace").strip(),
         )
 
+    async def _cleanup_agy_conversation(
+        self,
+        agy_bin: str,
+        conversation_id: str,
+        env: dict[str, str],
+    ) -> None:
+        """Delete the ephemeral headless `agy` conversation immediately after use (fail-open)."""
+        if os.environ.get("AGY_CLI_KEEP_CONVERSATIONS", "").strip().lower() in {"1", "true", "yes"}:
+            return
+        if not _AGY_CONV_ID_RE.match(conversation_id):
+            return
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                agy_bin,
+                "conversations",
+                "clean",
+                "--yes",
+                conversation_id,
+                cwd=tempfile.gettempdir(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            try:
+                _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                proc.kill()
+                await proc.wait()
+                logger.debug("Timed out cleaning ephemeral agy conversation %s", conversation_id)
+                return
+            if proc.returncode != 0:
+                logger.debug(
+                    "Failed to clean ephemeral agy conversation %s (exit=%s): %s",
+                    conversation_id,
+                    proc.returncode,
+                    stderr_b.decode("utf-8", errors="replace").strip()[:200],
+                )
+        except Exception as exc:
+            logger.debug("Ephemeral agy conversation cleanup error for %s: %s", conversation_id, exc)
+
     async def _call_agy_cli(
         self,
         slot: LLMProviderSlot,
@@ -516,86 +580,99 @@ class LLMRouter:
         model_arg = normalize_agy_model(slot.model)
         use_model = bool(model_arg)
 
-        with tempfile.TemporaryDirectory(prefix="ta_agy_") as tmp_cwd:
-            schema_file = Path(tmp_cwd) / "schema.json"
-            schema_file.write_text(
-                json.dumps(schema.model_json_schema(), ensure_ascii=False), encoding="utf-8"
-            )
-            # Attach the full prompt directly to -p=... because agy 1.6.1 ignores stdin when -p is non-empty.
-            cmd = [
-                agy_bin,
-                f"-p={full_prompt}",
-                "--disable-slash-commands",
-                "--output-format",
-                "json",
-                "--json-schema",
-                str(schema_file),
-                "--sandbox",
-            ]
-            if use_model:
-                cmd.extend(["--model", model_arg])
+        conv_ids_to_clean: list[str] = []
 
-            rc, stdout_text, stderr_text = await self._run_agy_subprocess(
-                cmd, combined_stdin, tmp_cwd, env, timeout
-            )
-            if rc != 0:
-                err_low = stderr_text.lower()
-                if any(
-                    tok in err_low
-                    for tok in (
-                        "--json-schema",
-                        "--sandbox",
-                        "--disable-slash-commands",
-                        "unknown flag",
-                        "unknown option",
-                        "unrecognized",
-                    )
-                ):
-                    fallback_cmd = [agy_bin, f"-p={full_prompt}", "--output-format", "json"]
-                    if use_model:
-                        fallback_cmd.extend(["--model", model_arg])
-                    rc, stdout_text, stderr_text = await self._run_agy_subprocess(
-                        fallback_cmd, combined_stdin, tmp_cwd, env, timeout
-                    )
-            if rc != 0:
-                raise RuntimeError(f"agy CLI 调用失败 (exit={rc}): {stderr_text[:400]}")
+        def _remember_conv_id(raw_out: str) -> None:
+            cid = _extract_agy_conversation_id(raw_out)
+            if cid and cid not in conv_ids_to_clean:
+                conv_ids_to_clean.append(cid)
 
         try:
-            envelope = json.loads(stdout_text)
-        except json.JSONDecodeError:
-            return stdout_text, 0, 0, 0
+            with tempfile.TemporaryDirectory(prefix="ta_agy_") as tmp_cwd:
+                schema_file = Path(tmp_cwd) / "schema.json"
+                schema_file.write_text(
+                    json.dumps(schema.model_json_schema(), ensure_ascii=False), encoding="utf-8"
+                )
+                # Attach the full prompt directly to -p=... because agy 1.6.1 ignores stdin when -p is non-empty.
+                cmd = [
+                    agy_bin,
+                    f"-p={full_prompt}",
+                    "--disable-slash-commands",
+                    "--output-format",
+                    "json",
+                    "--json-schema",
+                    str(schema_file),
+                    "--sandbox",
+                ]
+                if use_model:
+                    cmd.extend(["--model", model_arg])
 
-        if not isinstance(envelope, dict):
-            return stdout_text, 0, 0, 0
+                rc, stdout_text, stderr_text = await self._run_agy_subprocess(
+                    cmd, combined_stdin, tmp_cwd, env, timeout
+                )
+                _remember_conv_id(stdout_text)
+                if rc != 0:
+                    err_low = stderr_text.lower()
+                    if any(
+                        tok in err_low
+                        for tok in (
+                            "--json-schema",
+                            "--sandbox",
+                            "--disable-slash-commands",
+                            "unknown flag",
+                            "unknown option",
+                            "unrecognized",
+                        )
+                    ):
+                        fallback_cmd = [agy_bin, f"-p={full_prompt}", "--output-format", "json"]
+                        if use_model:
+                            fallback_cmd.extend(["--model", model_arg])
+                        rc, stdout_text, stderr_text = await self._run_agy_subprocess(
+                            fallback_cmd, combined_stdin, tmp_cwd, env, timeout
+                        )
+                        _remember_conv_id(stdout_text)
+                if rc != 0:
+                    raise RuntimeError(f"agy CLI 调用失败 (exit={rc}): {stderr_text[:400]}")
 
-        if str(envelope.get("status", "")).upper() == "ERROR":
-            raise RuntimeError(
-                str(envelope.get("error") or envelope.get("response") or stderr_text)[:400]
+            try:
+                envelope = json.loads(stdout_text)
+            except json.JSONDecodeError:
+                return stdout_text, 0, 0, 0
+
+            if not isinstance(envelope, dict):
+                return stdout_text, 0, 0, 0
+
+            if str(envelope.get("status", "")).upper() == "ERROR":
+                raise RuntimeError(
+                    str(envelope.get("error") or envelope.get("response") or stderr_text)[:400]
+                )
+
+            usage = envelope.get("usage") or {}
+            pt = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+            ct = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0) + int(
+                usage.get("thinking_tokens") or 0
             )
+            cached = int(usage.get("cache_read_tokens") or usage.get("cached_tokens") or 0)
 
-        usage = envelope.get("usage") or {}
-        pt = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-        ct = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0) + int(
-            usage.get("thinking_tokens") or 0
-        )
-        cached = int(usage.get("cache_read_tokens") or usage.get("cached_tokens") or 0)
+            structured = envelope.get("structured_output")
+            if isinstance(structured, dict):
+                extracted = json.dumps(structured, ensure_ascii=False)
+            elif isinstance(structured, str) and structured.strip():
+                extracted = structured
+            elif isinstance(envelope.get("response"), str) and envelope["response"].strip():
+                extracted = envelope["response"]
+            elif isinstance(envelope.get("response"), dict):
+                extracted = json.dumps(envelope["response"], ensure_ascii=False)
+            elif envelope.get("result") is not None:
+                res_val = envelope["result"]
+                extracted = res_val if isinstance(res_val, str) else json.dumps(res_val, ensure_ascii=False)
+            else:
+                extracted = json.dumps(envelope, ensure_ascii=False)
 
-        structured = envelope.get("structured_output")
-        if isinstance(structured, dict):
-            extracted = json.dumps(structured, ensure_ascii=False)
-        elif isinstance(structured, str) and structured.strip():
-            extracted = structured
-        elif isinstance(envelope.get("response"), str) and envelope["response"].strip():
-            extracted = envelope["response"]
-        elif isinstance(envelope.get("response"), dict):
-            extracted = json.dumps(envelope["response"], ensure_ascii=False)
-        elif envelope.get("result") is not None:
-            res_val = envelope["result"]
-            extracted = res_val if isinstance(res_val, str) else json.dumps(res_val, ensure_ascii=False)
-        else:
-            extracted = json.dumps(envelope, ensure_ascii=False)
-
-        return extracted, pt, ct, cached
+            return extracted, pt, ct, cached
+        finally:
+            for cid in conv_ids_to_clean:
+                await self._cleanup_agy_conversation(agy_bin, cid, env)
 
     async def _call_openai_compat(
         self,

@@ -214,7 +214,7 @@ stateDiagram-v2
   - 辅助脑（`HELPER_NEWS` / `HELPER_REFLECTION`）与连通测试：HTTP 默认 **`45s`**，`agy_cli` 默认 **`120s`**（`ANOMALY_WEB_RECON` 外层限时 `45s` fail-open）。
   - 捕获异常时强制携带异常类名（例如 `ReadTimeout (timeout=300s)` / `TimeoutError: agy CLI timed out after 300s`），避免空消息异常被吞成模糊提示。
 - **重试策略**：JSON/Schema 解析失败（`PARSE_ERROR`）自动带报错信息重试 `1` 次；HTTP `400` 扩展参数不兼容（如 `web_search` / `response_format`）或旧版 `agy` 标志不识别时自动降级重试 `1` 次。网络超时/限流/`5xx` 报错则安全跳过本轮（不乱下单，既有止损单保持有效）。
-- **`agy_cli` 隔离**：每次推理在空的 `tempfile.TemporaryDirectory`（`cwd=tmp_cwd`）中执行，启用 `AGY_CLI_NONINTERACTIVE_HEADLESS=true` 与 `--sandbox`（绝不把 `cwd` 设为项目目录，防止加载 `AGENTS.md` 扫描代码）。
+- **`agy_cli` 隔离与即用即清**：每次推理在空的 `tempfile.TemporaryDirectory`（`cwd=tmp_cwd`）中执行，启用 `AGY_CLI_NONINTERACTIVE_HEADLESS=true` 与 `--sandbox`（绝不把 `cwd` 设为项目目录，防止加载 `AGENTS.md` 扫描代码）；返回后在 `finally` 中 fail-open 执行 `agy conversations clean --yes <conversation_id>` 清理本次临时会话，避免对话记录膨胀（调试时可设 `AGY_CLI_KEEP_CONVERSATIONS=1` 保留）。
 - 仅记录 Token 计数（`prompt_tokens` / `completion_tokens` / `cached_tokens`）与 `latency_ms` 供日志排查，不做美元计费统计。
 
 ### 5.4 结构化决策输出 JSON Schema

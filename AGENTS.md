@@ -114,8 +114,9 @@ backend/tests/
    - **先挂后撤（Place-Before-Cancel）**：`update_tpsl` 更新止损必须先提交新 `STOP_MARKET` 单，再撤旧止损单。
    - **SQLite 外键写入顺序**：启用 `PRAGMA foreign_keys = ON`，落库任何关联 `position_id` 的订单前**必须先执行 `upsert_position()` 再执行 `upsert_order()`**。
 
-5. **`agy_cli` 无头调用工作目录隔离**
+5. **`agy_cli` 无头调用工作目录隔离与即用即清**
    - `_call_agy_cli()` **必须**在空的 `tempfile.TemporaryDirectory`（`cwd=tmp_cwd`）内运行 `agy`，设置 `AGY_CLI_NONINTERACTIVE_HEADLESS=true` 与 `--sandbox`；严禁把 `cwd` 设为项目仓库根目录（否则会自动加载本 `AGENTS.md` 并扫描项目代码）。
+   - 每次无头调用结束后自动 fail-open 执行 `agy conversations clean --yes <conversation_id>` 清除本次临时会话（仅调试时设 `AGY_CLI_KEEP_CONVERSATIONS=1` 跳过）。
 
 6. **密钥安全、代理隔离与轻量化约束**
    - 交易所与大模型密钥及代理地址（`proxy_url_enc`）入库前必须经 `SecretBox.encrypt()` 加密，API 响应仅返回脱敏值。

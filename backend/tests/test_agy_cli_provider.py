@@ -38,6 +38,8 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "conversations" and args[1] == "clean":
+    sys.exit(0)
 prompt_arg = next((a[3:] for a in args if a.startswith("-p=")), "")
 stdin_text = prompt_arg + sys.stdin.read()
 Path({str(record_file)!r}).write_text(json.dumps({{
@@ -328,6 +330,8 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "conversations" and args[1] == "clean":
+    sys.exit(0)
 prompt_arg = next((a[3:] for a in args if a.startswith("-p=")), "")
 Path({str(record_file)!r}).write_text(json.dumps({{
     "prompt": prompt_arg,
@@ -481,3 +485,86 @@ async def test_chief_trader_300s_timeout_and_nonempty_error_formatting(
         assert seen_agent_timeouts == [300.0]
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_agy_cli_ephemeral_conversation_auto_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import BaseModel
+
+    class _Ping(BaseModel):
+        ok: bool
+        reply: str
+
+    clean_log = tmp_path / "cleaned.jsonl"
+    mode_file = tmp_path / "mode.txt"
+    mode_file.write_text("ok", encoding="utf-8")
+
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy_cleanup",
+        f"""
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if len(args) >= 4 and args[0] == "conversations" and args[1] == "clean":
+    with open({str(clean_log)!r}, "a", encoding="utf-8") as f:
+        f.write(json.dumps(args) + "\\n")
+    mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+    if mode == "clean_fail":
+        sys.stderr.write("mock clean failure")
+        sys.exit(1)
+    sys.exit(0)
+
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if mode == "err_status":
+    print(json.dumps({{
+        "conversation_id": "conv-err-12345678",
+        "status": "ERROR",
+        "error": "simulated model error",
+    }}))
+    sys.exit(0)
+
+cid = "conv-ok-12345678" if mode == "ok" else "conv-cf-12345678"
+print(json.dumps({{
+    "conversation_id": cid,
+    "status": "SUCCESS",
+    "structured_output": {{"ok": True, "reply": "pong"}},
+    "usage": {{"input_tokens": 10, "output_tokens": 5}},
+}}))
+""",
+    )
+
+    box = SecretBox(data_dir=tmp_path)
+    router = LLMRouter(box)
+    slot = LLMProviderSlot(provider="agy_cli", model="default", base_url=str(mock_agy), api_key_enc=None)
+    monkeypatch.delenv("AGY_CLI_KEEP_CONVERSATIONS", raising=False)
+
+    # 1. Successful call cleans its exact conversation_id immediately
+    res1 = await router.invoke_structured(slot, "sys", "usr", _Ping)
+    assert res1.status == "SUCCESS"
+    lines1 = [json.loads(l) for l in clean_log.read_text(encoding="utf-8").splitlines()]
+    assert lines1 == [["conversations", "clean", "--yes", "conv-ok-12345678"]]
+
+    # 2. ERROR envelope with conversation_id still cleans up before returning API_ERROR
+    mode_file.write_text("err_status", encoding="utf-8")
+    res2 = await router.invoke_structured(slot, "sys", "usr", _Ping)
+    assert res2.status == "API_ERROR"
+    lines2 = [json.loads(l) for l in clean_log.read_text(encoding="utf-8").splitlines()]
+    assert lines2[-1] == ["conversations", "clean", "--yes", "conv-err-12345678"]
+
+    # 3. Cleanup command failure is strictly fail-open (main call still returns SUCCESS)
+    mode_file.write_text("clean_fail", encoding="utf-8")
+    res3 = await router.invoke_structured(slot, "sys", "usr", _Ping)
+    assert res3.status == "SUCCESS"
+    assert res3.parsed is not None and res3.parsed.reply == "pong"
+
+    # 4. AGY_CLI_KEEP_CONVERSATIONS=1 skips cleanup for debugging
+    before_count = len(clean_log.read_text(encoding="utf-8").splitlines())
+    mode_file.write_text("ok", encoding="utf-8")
+    monkeypatch.setenv("AGY_CLI_KEEP_CONVERSATIONS", "1")
+    res4 = await router.invoke_structured(slot, "sys", "usr", _Ping)
+    assert res4.status == "SUCCESS"
+    after_count = len(clean_log.read_text(encoding="utf-8").splitlines())
+    assert after_count == before_count
