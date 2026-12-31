@@ -10,6 +10,7 @@ import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from collections import deque
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
@@ -80,23 +81,40 @@ OFFICIAL_POLICY_KEYWORDS = (
     "etf",
 )
 
-URGENT_PATTERN = re.compile(
+CRITICAL_URGENT_PATTERN = re.compile(
+    r"(?:"
+    r"\bdepeg(?:ged|ging|s)?\b"
+    r"|\bbankrupt(?:cy)?\b|\binsolven(?:t|cy)\b"
+    r"|\b(?:withdrawals?|trading|deposits?)\s+(?:halted|suspended|paused|frozen)\b"
+    r"|\b(?:halted|suspended|paused|frozen)\s+(?:withdrawals?|trading|deposits?)\b"
+    r"|\b(?:binance|coinbase|bybit|okx|tether|usdt|usdc|ethereum|solana|bitcoin|exchange|mainnet|bridge|protocol|defi)\s+"
+    r"(?:hacked|exploited|drained|outage|halted|insolvent|bankrupt|depegged|seized|indicted)\b"
+    r"|\b(?:hack(?:ed)?|exploit(?:ed)?|drains?|drained)\s+(?:for\s+|of\s+)?\$\d"
+    r"|\bemergency\s+(?:rate\s+cut|rate\s+hike|fomc|meeting|halt)\b"
+    r"|\bflash\s+crash\b|\bblack\s+swan\b"
+    r")",
+    re.IGNORECASE,
+)
+
+OFFICIAL_CRITICAL_PATTERN = re.compile(
     r"\b(?:"
-    r"hack(?:ed|s)?|exploit(?:ed|s)?|depeg(?:ged|s)?|bankrupt(?:cy)?|outage|halted|"
-    r"crash(?:ed|es)?|liquidation(?:s)?|fomc|cpi|ppi|nfp|powell|fed|"
-    r"federal\s+reserve|sec|tariff(?:s)?|war|sanction(?:ed|s)?|"
-    r"rate\s+cut(?:s)?|rate\s+hike(?:s)?|interest\s+rate(?:s)?|recession|"
-    r"executive\s+order|emergency"
+    r"fomc\s+statement|emergency|interest\s+rate|rate\s+cut|rate\s+hike|"
+    r"spot\s+(?:bitcoin|ethereum|crypto)\s+etf|"
+    r"binance|tether|coinbase|charges|sues|halts|suspends|enforcement"
     r")\b",
     re.IGNORECASE,
 )
 
 
-def is_urgent_headline(headline: str) -> bool:
-    """Return True if a headline warrants immediate (<5m) Helper LLM evaluation."""
+def is_critical_headline(headline: str) -> bool:
+    """Return True only for truly systemic/critical breaking events warranting immediate Helper wake."""
     if headline.startswith(("[Fed]", "[SEC]")):
-        return True
-    return bool(URGENT_PATTERN.search(headline))
+        return bool(OFFICIAL_CRITICAL_PATTERN.search(headline))
+    return bool(CRITICAL_URGENT_PATTERN.search(headline))
+
+
+# Compatibility alias
+is_urgent_headline = is_critical_headline
 
 DEFAULT_RSS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
@@ -203,7 +221,9 @@ class NewsMacroWorker:
         summarize_fn: SummarizeCallback | None = None,
         on_black_swan: BlackSwanCallback | None = None,
         poll_interval_sec: float = 300.0,
-        active_recon_interval_sec: float = 1800.0,
+        active_recon_interval_sec: float = 3600.0,
+        critical_cooldown_sec: float = 1800.0,
+        buffer_maxlen: int = 30,
         offline: bool = False,
         rss_feeds: list[str] | None = None,
         max_item_age_hours: float = 6.0,
@@ -213,16 +233,25 @@ class NewsMacroWorker:
         self.on_black_swan = on_black_swan
         self.poll_interval_sec = poll_interval_sec
         self.active_recon_interval_sec = active_recon_interval_sec
+        self.critical_cooldown_sec = critical_cooldown_sec
+        self.buffer_maxlen = buffer_maxlen
         self.offline = offline
         self.rss_feeds = rss_feeds or DEFAULT_RSS_FEEDS
         self.max_item_age_hours = max_item_age_hours
         self.is_active_fn = is_active_fn
         self.state = MacroHazardState()
         self._seen_hashes: set[str] = set()
-        self._pending_headlines: list[str] = []
+        self._news_buffer: deque[str] = deque(maxlen=buffer_maxlen)
         self._last_recon_mono: float = 0.0
+        self._last_critical_mono: float = 0.0
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+
+    def drain_news_buffer(self) -> list[str]:
+        """Pop and return all buffered headlines from memory, clearing the container."""
+        items = list(self._news_buffer)
+        self._news_buffer.clear()
+        return items
 
     async def start(self) -> None:
         if self.offline or (self._task is not None and not self._task.done()):
@@ -257,27 +286,38 @@ class NewsMacroWorker:
 
         fresh_headlines = await self._fetch_filtered_headlines()
         if fresh_headlines:
-            existing = set(self._pending_headlines)
+            existing = set(self._news_buffer)
             for h in fresh_headlines:
                 if h not in existing:
-                    self._pending_headlines.append(h)
+                    self._news_buffer.append(h)
                     existing.add(h)
-            if len(self._pending_headlines) > 15:
-                self._pending_headlines = self._pending_headlines[-15:]
 
-        has_urgent = any(is_urgent_headline(h) for h in self._pending_headlines)
-        due_active_recon = (self._last_recon_mono == 0.0) or (
-            time.monotonic() - self._last_recon_mono >= self.active_recon_interval_sec
-        )
+        # Empty-container guard: never wake Helper when there are no new buffered items
+        if not self._news_buffer:
+            self.state.updated_at = utc_now_iso()
+            return self.state
+
         if self._stop_event.is_set():
             return self.state
-        if self.summarize_fn is not None and (has_urgent or due_active_recon):
-            batch = list(self._pending_headlines)
+
+        now_mono = time.monotonic()
+        due_fixed = (self._last_recon_mono == 0.0) or (
+            now_mono - self._last_recon_mono >= self.active_recon_interval_sec
+        )
+        has_critical = any(is_critical_headline(h) for h in self._news_buffer)
+        critical_ready = has_critical and (
+            self._last_critical_mono == 0.0
+            or (now_mono - self._last_critical_mono >= self.critical_cooldown_sec)
+        )
+        if self.summarize_fn is not None and (due_fixed or critical_ready):
+            batch = self.drain_news_buffer()
+            # Advance timers unconditionally before calling Helper to avoid 5m failure retry loops
+            self._last_recon_mono = now_mono
+            if critical_ready and not due_fixed:
+                self._last_critical_mono = now_mono
             try:
                 new_state = await self.summarize_fn(batch)
                 if new_state is not None:
-                    self._pending_headlines.clear()
-                    self._last_recon_mono = time.monotonic()
                     new_state.fear_greed_index = self.state.fear_greed_index
                     new_state.fear_greed_label = self.state.fear_greed_label
                     new_state.updated_at = utc_now_iso()

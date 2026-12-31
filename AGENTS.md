@@ -53,7 +53,7 @@ backend/app/
     derivatives_poller.py        # 5m CCXT REST 轮询（资金费率 / OI / 大户多空比）与盘口深度失衡
     indicators.py                # 纯 NumPy 指标（EMA/ATR/RSI/MACD/BB/VWAP/Swing/Volume Profile/CVD）
     context_builder.py           # 多币种压缩快照构造器（目标 < 3,500 tokens）
-    news_macro_worker.py         # fail-open 恐贪指数、7 源 RSS/Atom（紧急/常规分级降频与停机免打扰）
+    news_macro_worker.py         # fail-open 恐贪指数、7 源 RSS/Atom（内存容器 1h 固定消费、空容器跳过、极严危机兜底与停机免打扰）
   scheduler/
     wakeup_scheduler.py          # 5 级优先队列（P0..P4）、防抖冷却、Single-Flight 互斥锁 execution_lock()
   cognitive/

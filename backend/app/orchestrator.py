@@ -126,6 +126,8 @@ class TradingOrchestrator:
         self._stop_bg = asyncio.Event()
         self._last_snapshot_at: float = 0.0
         self._last_reconcile_at: float = 0.0
+        self._last_anomaly_recon_mono: float = 0.0
+        self._anomaly_recon_cooldown_sec: float = 1800.0
         self._last_prune_date: str = ""
         self._bg_reflection_tasks: set[asyncio.Task[Any]] = set()
 
@@ -1042,11 +1044,19 @@ class TradingOrchestrator:
         )
 
     async def _run_anomaly_web_recon(self, symbol: str, anomaly_summary: str) -> str | None:
-        """Fail-open flash web recon triggered by 15m volatility/volume/OI anomalies."""
+        """Fail-open flash web recon triggered by volatility/volume/OI anomalies with 30m global cooldown."""
         cfg = await self.repo.get_config()
         slot = cfg.llm_config.helper
         if not slot.is_configured:
             return None
+        now_mono = time.monotonic()
+        if (
+            self._last_anomaly_recon_mono > 0.0
+            and now_mono - self._last_anomaly_recon_mono < self._anomaly_recon_cooldown_sec
+        ):
+            return None
+        self._last_anomaly_recon_mono = now_mono
+
         base_asset = symbol.upper().replace("USDT", "") or symbol.upper()
         try:
             quick_headlines = await self.news_worker.fetch_symbol_search_headlines(
@@ -1054,6 +1064,7 @@ class TradingOrchestrator:
             )
         except Exception:
             quick_headlines = []
+        buffered_headlines = self.news_worker.drain_news_buffer()
 
         parts = [
             f"Current UTC Time: {utc_now_iso()}",
@@ -1062,6 +1073,10 @@ class TradingOrchestrator:
         ]
         if quick_headlines:
             parts.append("Quick RSS Search Hints:\n" + "\n".join(f"- {h}" for h in quick_headlines))
+        if buffered_headlines:
+            parts.append(
+                "Buffered RSS Headlines:\n" + "\n".join(f"- {h}" for h in buffered_headlines[-10:])
+            )
         prompt = "\n".join(parts)
 
         try:
@@ -1123,6 +1138,7 @@ class TradingOrchestrator:
             confidence=res.parsed.confidence,
             updated_at=utc_now_iso(),
         )
+        self.news_worker._last_recon_mono = time.monotonic()
         return f"Helper Web Recon [{res.parsed.hazard_level}]: {res.parsed.summary}"
 
     async def _on_mark_price_tick(

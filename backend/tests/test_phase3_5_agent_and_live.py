@@ -621,18 +621,26 @@ async def test_anomaly_flash_web_recon_enriches_chief_and_fails_open(tmp_path: P
         assert "Helper Web Recon [BLACK_SWAN_ALERT]" in calls[1]["user_prompt"]
         assert orch.news_worker.state.hazard_level == HazardLevel.BLACK_SWAN_ALERT
 
-        # Scenario 2: Helper times out -> fail-open, Chief still executes and logs SUCCESS
+        # Scenario 1b: Immediate second anomaly within 30m global cooldown skips Helper recon
         calls.clear()
+        ev_cd = WakeupEvent(3, 2, TriggerType.VOLATILITY_OI_ANOMALY, "ETHUSDT anomaly: 5m shock", symbol="ETHUSDT")
+        await orch._handle_wakeup(ev_cd)
+        assert len(calls) == 1
+        assert calls[0]["schema"] == "TraderDecisionOutput" and calls[0]["web"] is False
+
+        # Scenario 2: After cooldown resets, Helper times out -> fail-open, Chief still executes and logs SUCCESS
+        calls.clear()
+        orch._last_anomaly_recon_mono = 0.0
         helper_should_timeout["flag"] = True
-        ev2 = WakeupEvent(3, 2, TriggerType.VOLATILITY_OI_ANOMALY, "SOLUSDT anomaly: 15m OI change 4.5%", symbol="SOLUSDT")
+        ev2 = WakeupEvent(3, 3, TriggerType.VOLATILITY_OI_ANOMALY, "SOLUSDT anomaly: 15m OI change 4.5%", symbol="SOLUSDT")
         await orch._handle_wakeup(ev2)
         assert len(calls) == 2
         assert calls[0]["web"] is True
         assert calls[1]["schema"] == "TraderDecisionOutput" and calls[1]["web"] is False
         logs, total = await orch.repo.list_decision_logs(ExecutionMode.PAPER)
-        assert total == 3  # 1 ANOMALY_WEB_RECON + 2 CHIEF_TRADER
+        assert total == 4  # 1 ANOMALY_WEB_RECON + 3 CHIEF_TRADER
         chief_logs = [l for l in logs if l["role"] == "CHIEF_TRADER"]
-        assert len(chief_logs) == 2 and all(l["status"] == "SUCCESS" for l in chief_logs)
+        assert len(chief_logs) == 3 and all(l["status"] == "SUCCESS" for l in chief_logs)
     finally:
         await db.close()
 
@@ -787,20 +795,29 @@ async def test_rapid_price_shock_and_5m_shock_trigger_anomaly_with_cooldown(
 async def test_news_worker_throttles_routine_headlines_and_skips_when_stopped() -> None:
     import time as _time
     from app.domain.models import MacroHazardState
-    from app.perception.news_macro_worker import NewsMacroWorker, is_urgent_headline
+    from app.perception.news_macro_worker import NewsMacroWorker, is_critical_headline
 
-    # Word-boundary checks: traps must NOT trigger urgent wakeup
-    assert not is_urgent_headline("[CoinDesk] Bitcoin staking reward program expands in second sector")
-    assert not is_urgent_headline("[TheBlock] Looking forward to Ethereum L2 adoption")
-    assert is_urgent_headline("[CoinDesk] Major bridge exploit drains $50M")
-    assert is_urgent_headline("[TheBlock] Binance withdraws halted after outage")
-    assert is_urgent_headline("[Fed] Statement released")
-    assert is_urgent_headline("[SEC] Notice issued")
-    assert is_urgent_headline("[BreakingWire] Powell signals rate cut ahead of CPI")
+    # Non-critical media noise (even containing fed/sec/tariff/crash/cpi/rate cut) must NOT wake immediately
+    assert not is_critical_headline("[CoinDesk] Bitcoin staking reward program expands in second sector")
+    assert not is_critical_headline("[TheBlock] Looking forward to Ethereum L2 adoption")
+    assert not is_critical_headline("[BreakingWire] Powell signals rate cut ahead of CPI")
+    assert not is_critical_headline("[CoinDesk] Crypto market crash triggers $200M liquidations")
+    assert not is_critical_headline("[Cointelegraph] Analysts debate new Trump tariff impact on Bitcoin")
+    assert not is_critical_headline("[Fed] Minutes of the Federal Reserve Board discount rate meeting")
+    assert not is_critical_headline("[SEC] SEC announces conference schedule for fintech week")
+
+    # Truly critical systemic crises MUST trigger immediate fallback
+    assert is_critical_headline("[CoinDesk] Major bridge exploit drains $50M")
+    assert is_critical_headline("[TheBlock] Binance withdrawals halted after outage")
+    assert is_critical_headline("[Decrypt] USDT depegged briefly across major exchanges")
+    assert is_critical_headline("[CoinDesk] Crypto lender files for bankruptcy")
+    assert is_critical_headline("[Fed] Federal Reserve issues FOMC statement on emergency rate cut")
+    assert is_critical_headline("[SEC] SEC charges Binance with securities violations")
 
     active_flag = {"on": True}
     headline_queue: list[list[str]] = []
     seen_batches: list[list[str]] = []
+    should_fail = {"flag": False}
 
     async def fake_is_active() -> bool:
         return active_flag["on"]
@@ -812,48 +829,88 @@ async def test_news_worker_throttles_routine_headlines_and_skips_when_stopped() 
         return headline_queue.pop(0) if headline_queue else []
 
     async def fake_summarize(batch: list[str]) -> MacroHazardState:
+        if should_fail["flag"]:
+            raise RuntimeError("simulated helper failure")
         seen_batches.append(batch)
         return MacroHazardState()
 
     worker = NewsMacroWorker(
         summarize_fn=fake_summarize,
         poll_interval_sec=300.0,
-        active_recon_interval_sec=1800.0,
+        active_recon_interval_sec=3600.0,
+        critical_cooldown_sec=1800.0,
+        buffer_maxlen=4,
         is_active_fn=fake_is_active,
     )
     worker._fetch_fear_greed = fake_fng  # type: ignore[method-assign]
     worker._fetch_filtered_headlines = fake_fetch  # type: ignore[method-assign]
-    worker._last_recon_mono = _time.monotonic()  # Pretend initial recon just ran
 
-    # 1. Routine BTC/ETH headlines & word-boundary traps stay buffered (0 LLM calls)
+    # 1. Empty container NEVER wakes Helper even on initial startup (_last_recon_mono == 0)
+    await worker.refresh_once()
+    assert len(seen_batches) == 0
+    assert len(worker._news_buffer) == 0
+
+    # 2. Routine & media-clickbait headlines stay buffered in memory (0 LLM calls before 1h)
+    worker._last_recon_mono = _time.monotonic()
     headline_queue.append(
         [
-            "[CoinDesk] Bitcoin staking reward program expands in second sector",
-            "[TheBlock] Solana DEX volume grows steadily this week",
+            "[CoinDesk] Bitcoin staking reward program expands",
+            "[BreakingWire] Powell signals rate cut ahead of CPI",
+            "[Cointelegraph] Crypto market crash sparks liquidation fears",
         ]
     )
     await worker.refresh_once()
     assert len(seen_batches) == 0
-    assert len(worker._pending_headlines) == 2
+    assert len(worker._news_buffer) == 3
 
-    # 2. Urgent headline wakes Helper immediately and flushes buffered routine items together
-    headline_queue.append(["[Decrypt] Major DeFi protocol exploit reported"])
+    # 3. Bounded deque drops oldest when exceeding maxlen (4)
+    headline_queue.append(
+        [
+            "[TheBlock] Solana DEX volume hits weekly high",
+            "[Decrypt] Ethereum layer-2 fees decline steadily",
+        ]
+    )
+    await worker.refresh_once()
+    assert len(seen_batches) == 0
+    assert len(worker._news_buffer) == 4
+    assert "[CoinDesk] Bitcoin staking reward program expands" not in worker._news_buffer
+
+    # 4. Truly critical headline wakes Helper immediately and drains buffered items together
+    headline_queue.append(["[Decrypt] USDT depegged on major venues"])
     await worker.refresh_once()
     assert len(seen_batches) == 1
-    assert len(seen_batches[0]) == 3
-    assert worker._pending_headlines == []
+    assert "[Decrypt] USDT depegged on major venues" in seen_batches[0]
+    assert len(worker._news_buffer) == 0
 
-    # 3. Overdue 30m window wakes Helper with buffered routine headlines
-    headline_queue.append(["[CoinDesk] Ethereum ETF marketing update"])
+    # 5. Second critical headline within 30m cooldown stays buffered (no spam)
+    headline_queue.append(["[CoinDesk] Major bridge exploit drains $50M"])
     await worker.refresh_once()
-    assert len(seen_batches) == 1  # Still buffered before 30m
-    worker._last_recon_mono = _time.monotonic() - 1805.0
+    assert len(seen_batches) == 1
+    assert len(worker._news_buffer) == 1
+
+    # 6. After 1h (3600s) fixed interval arrives, Helper consumes buffered headlines
+    worker._last_recon_mono = _time.monotonic() - 3605.0
     await worker.refresh_once()
     assert len(seen_batches) == 2
-    assert seen_batches[1] == ["[CoinDesk] Ethereum ETF marketing update"]
+    assert seen_batches[1] == ["[CoinDesk] Major bridge exploit drains $50M"]
+    assert len(worker._news_buffer) == 0
 
-    # 4. STOPPED / HALTED engine completely skips Helper even for urgent headlines
+    # 7. Even when 1h timer is overdue again, EMPTY container skips Helper
+    worker._last_recon_mono = _time.monotonic() - 3605.0
+    await worker.refresh_once()
+    assert len(seen_batches) == 2
+
+    # 8. Failed Helper call drains buffer and advances timer (no 5m retry loop)
+    should_fail["flag"] = True
+    headline_queue.append(["[CoinDesk] Ethereum ETF marketing update"])
+    await worker.refresh_once()
+    assert len(seen_batches) == 2
+    assert len(worker._news_buffer) == 0
+    assert worker._last_recon_mono > _time.monotonic() - 10.0
+
+    # 9. STOPPED / HALTED engine completely skips Helper even for critical headlines
+    should_fail["flag"] = False
     active_flag["on"] = False
-    headline_queue.append(["[Fed] Emergency FOMC rate cut"])
+    headline_queue.append(["[Fed] Federal Reserve issues FOMC statement on emergency rate cut"])
     await worker.refresh_once()
     assert len(seen_batches) == 2

@@ -130,8 +130,9 @@ flowchart TD
   - 7 个 RSS / Atom 源：`CoinDesk`、`Cointelegraph`、`TheBlock`、`Decrypt`、`Google News BreakingWire`、`Federal Reserve`（`[Fed]`）、`SEC`（`[SEC]`），自动过滤超过 **`6` 小时**的陈旧新闻并按标题哈希去重。
 - **分级降频与停机免打扰**：
   - **轮询周期 `300s`（5 分钟）**，常规巡检周期 **`1800s`（30 分钟）**。
-  - **紧急快讯即时唤醒**：命中 `[Fed]` / `[SEC]` 前缀或词边界正则 `URGENT_PATTERN`（`hack` / `exploit` / `depeg` / `bankrupt` / `outage` / `halted` / `crash` / `liquidation` / `fomc` / `cpi` / `ppi` / `nfp` / `powell` / `fed` / `sec` / `tariff` / `war` / `sanction` / `rate cut/hike` / `interest rate` / `recession` / `executive order` / `emergency`）时，在 `5m` 内立即唤醒 `HELPER_NEWS` 并合并带出当前缓冲标题。
-  - **常规资讯缓冲**：仅含 `btc` / `eth` / `sol` 等常规词的资讯暂存至 `_pending_headlines`（去重，最多 15 条），等待 `30m` 常规周期合并总结，大幅减少低价值调用。
+  - **纯内存生产-消费缓冲（`deque(maxlen=30)`，不落盘）**：RSS 轮询仅将去重后的新闻写入内存容器 `_news_buffer`，绝不写 SQLite；**容器为空时绝不调用副脑**。
+  - **固定 1 小时批量消费**：到达 `active_recon_interval_sec = 3600s`（1 小时）周期且容器非空时，一次性取出并清空容器，调用 1 次 `HELPER_NEWS` 汇总风险；调用失败也会推进计时器并清空本批，避免 5m 死循环重试。
+  - **极严紧急快讯兜底（30m 冷却）**：仅当命中系统性危机特征（`CRITICAL_URGENT_PATTERN`：脱锚/破产/暂停提现或交易/交易所或主网桥被黑/巨额盗窃/紧急降息/闪崩）或 `[Fed]`/`[SEC]` 官网关键公告动作（`OFFICIAL_CRITICAL_PATTERN`）且距上次紧急唤醒 `>= 1800s` 时，立即触发一次消费并带出当前容器内全部积压新闻。普通媒体提及 `Fed`/`SEC`/`CPI`/`tariff`/`crash` 均归入 1 小时缓冲，彻底避免标题党刷频。
   - **停机跳过**：当引擎处于 `STOPPED` 或 `HALTED_CIRCUIT_BREAKER` 时，直接跳过 RSS 抓取与副脑 LLM 调用。
 - **只读联网情报与防价格污染**：`HELPER_NEWS` 是唯一允许启用只读 Web Search（`enable_web_search=True`）的角色；严格禁止引用网页中的陈旧币价或技术点位（实时价格仅以币安 WebSocket 为准），输出纯英文结构化 `NewsHazardOutput`（`NORMAL` / `UPCOMING_HIGH_IMPACT_EVENT` / `BLACK_SWAN_ALERT`）。若判定 `BLACK_SWAN_ALERT` 且 `confidence >= 0.75` 且当前有持仓，立即投递 `P1 MACRO_BLACK_SWAN`。
 
@@ -169,7 +170,7 @@ stateDiagram-v2
 | **P0** | `MANUAL_WAKE` | 用户在后台点击「手动唤醒 AI」 | 立即唤醒 |
 | **P1** | `MACRO_BLACK_SWAN` | `HELPER_NEWS` 判定 `BLACK_SWAN_ALERT` 且当前有持仓 | 同小时去重，全局冷却 `10m` |
 | **P2** | `PRICE_WATCH_HIT` | 实时标记价命中 AI 自设的 `PriceWatchAlert` | 单闹钟冷却 `3m`，触发后置 `TRIGGERED` |
-| **P3** | `VOLATILITY_OI_ANOMALY` | 满足任一：① `1m` 急涨跌 `>= 1.8%` 或 `5m >= 2.2%`；② `5m` 实体 `>= 2.0%` / 振幅 `>= 2.5%` / 放量 `> 4x MA20` 且振幅 `>= 1.5%`；③ `15m` 振幅 `> 2x` 均值 / 放量 `> 3x MA20` / `OI` 变动 `> 3%`。唤醒主脑前先由辅助脑执行限时（`45s`）fail-open 闪查归因（`ANOMALY_WEB_RECON`） | 单币种冷却 `15m`，全局最小间隔 `2m` |
+| **P3** | `VOLATILITY_OI_ANOMALY` | 满足任一：① `1m` 急涨跌 `>= 1.8%` 或 `5m >= 2.2%`；② `5m` 实体 `>= 2.0%` / 振幅 `>= 2.5%` / 放量 `> 4x MA20` 且振幅 `>= 1.5%`；③ `15m` 振幅 `> 2x` 均值 / 放量 `> 3x MA20` / `OI` 变动 `> 3%`。唤醒主脑前先由辅助脑执行限时（`45s`）fail-open 闪查归因（`ANOMALY_WEB_RECON`，带 `30m` 全局冷却并顺带消费内存新闻容器） | 单币种冷却 `15m`，全局最小间隔 `2m` |
 | **P4** | `ADAPTIVE_HEARTBEAT` | 有持仓或未成交开仓挂单：`15m` 收线触发；完全空仓无挂单：`1H` 收线触发 | 若前 `3m` 内刚完成高优唤醒则跳过 |
 
 ### 4.3 单实例锁、端口递增、优雅排空与重启恢复
