@@ -87,7 +87,7 @@ flowchart TD
 
 | 平台 | 支持级别 | 运行与守护方式 | 注意事项 |
 | :--- | :--- | :--- | :--- |
-| **Linux (`x86_64` / `ARM64`)** | 生产首选 | `deploy/install.sh` + `systemd`（或 `./start.sh` / `./stop.sh`） | 完整支持 GitHub Release 免构建包、非 root 运行（`PermissionError` 安全探测） |
+| **Linux (`x86_64` / `ARM64`)** | 生产首选 | `./start.sh` / `./stop.sh`（可按需自配 `systemd`） | 完整支持本地 `agy_cli`、Bun 构建与 `fcntl.flock` |
 | **macOS (Apple Silicon / Intel)** | 原生支持 | `./start.sh` / `./stop.sh`（或自配 `launchd`） | 支持本地 `agy_cli`、Bun 构建与 `fcntl.flock`；不使用 `systemd` |
 | **Windows** | 经 WSL2 支持 | 在 **WSL2 (Ubuntu)** 内按 Linux 方式运行 | 主进程依赖 POSIX `fcntl.flock` 单实例锁，`start.sh`/`stop.sh` 为 Bash 脚本 |
 
@@ -212,7 +212,7 @@ stateDiagram-v2
   - 辅助脑（`HELPER_NEWS` / `HELPER_REFLECTION`）与连通测试：HTTP 默认 **`45s`**，`agy_cli` 默认 **`120s`**（`ANOMALY_WEB_RECON` 外层限时 `45s` fail-open）。
   - 捕获异常时强制携带异常类名（例如 `ReadTimeout (timeout=300s)` / `TimeoutError: agy CLI timed out after 300s`），避免空消息异常被吞成模糊提示。
 - **重试策略**：JSON/Schema 解析失败（`PARSE_ERROR`）自动带报错信息重试 `1` 次；HTTP `400` 扩展参数不兼容（如 `web_search` / `response_format`）或旧版 `agy` 标志不识别时自动降级重试 `1` 次。网络超时/限流/`5xx` 报错则安全跳过本轮（不乱下单，既有止损单保持有效）。
-- **`agy_cli` 隔离与非 root 兼容**：每次推理在空的 `tempfile.TemporaryDirectory`（`cwd=tmp_cwd`）中执行，启用 `AGY_CLI_NONINTERACTIVE_HEADLESS=true` 与 `--sandbox`（绝不把 `cwd` 设为项目目录，防止加载 `AGENTS.md` 扫描代码）；路径探测通过 `_safe_exists()` / `is_agy_auth_ready()` 安全吞掉 `PermissionError`，兼容非 root Linux 用户与 CI 环境。
+- **`agy_cli` 隔离**：每次推理在空的 `tempfile.TemporaryDirectory`（`cwd=tmp_cwd`）中执行，启用 `AGY_CLI_NONINTERACTIVE_HEADLESS=true` 与 `--sandbox`（绝不把 `cwd` 设为项目目录，防止加载 `AGENTS.md` 扫描代码）。
 - 仅记录 Token 计数（`prompt_tokens` / `completion_tokens` / `cached_tokens`）与 `latency_ms` 供日志排查，不做美元计费统计。
 
 ### 5.4 结构化决策输出 JSON Schema
@@ -635,11 +635,6 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 
 ```text
 trade-agent/
-├── .github/workflows/release.yml   # push main / v* 自动测试、Bun 构建并发布 Release 预编译包
-├── deploy/
-│   ├── install.sh                  # 免构建一键安装（支持 .venv / 系统 pip / systemd）
-│   ├── upgrade.sh                  # 优雅停机 -> SHA256 校验 -> 覆盖程序保留 data/ 与 .env -> 智能 pip 同步 -> 健康检查
-│   └── trade-agent.service         # systemd 单元模板（KillMode=process + TimeoutStopSec=infinity）
 ├── docs/ARCHITECTURE.md            # 本文档（权威设计基线）
 ├── backend/
 │   ├── pyproject.toml              # Python >= 3.11 依赖清单
@@ -686,7 +681,7 @@ trade-agent/
 
 ### 10.3 跨平台生产运维与实盘上线清单
 
-1. **发布与无损升级**：生产 Linux 节点优先采用 GitHub Release 预编译包 + `deploy/install.sh` / `deploy/upgrade.sh` + `systemd`（免在服务器装 Bun 或编译）。源码部署/macOS/WSL2 使用 `./start.sh` 与 `./stop.sh`。
+1. **守护进程启停**：使用 `./start.sh` 与 `./stop.sh` 管理单进程生命周期（`stop.sh` 阻塞等待全部在途 AI 推理、复盘与网络请求完成后优雅退出）。
 2. **网络地域与代理**：确认宿主机能访问 `https://fapi.binance.com/fapi/v1/ping` 返回 `{}`。若所在区域返回 HTTP `451`，在 WebUI 填写 HTTP / HTTPS / SOCKS5 代理并点「测试币安连通性」。
 3. **系统时钟同步**：开启 NTP（Linux 用 `chrony` 或 `systemd-timesyncd`，macOS/Windows 保持自动校时），与 UTC 误差 `< 500ms`，防止币安 `-1021` 报错。
 4. **SQLite 热备**：定期使用 `sqlite3 data/trade_agent.db ".backup '/backup/trade_agent_YYYYMMDD.db'"`（切勿运行中仅 `cp` 主库而忽略 `-wal`）；如需清空 Demo 预热账本再切主网，使用系统配置页的 **`仅重置实盘 (LIVE) 账本`**。

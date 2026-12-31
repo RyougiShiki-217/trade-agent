@@ -24,7 +24,7 @@ cd frontend && bun run build
 # 如修改了依赖，先执行 bun install
 
 # 后台守护启停（仅支持单进程 workers=1，起始端口 8000 被占用时自动递增）
-./start.sh        # 自动识别 .venv/bin/python3，日志写入 data/server.log
+./start.sh        # 日志写入 data/server.log
 ./stop.sh         # 阻塞优雅停止（等待全部在途 AI 推理 / 网络请求完成再退出，绝不强杀）
 ```
 
@@ -57,7 +57,7 @@ backend/app/
   scheduler/
     wakeup_scheduler.py          # 5 级优先队列（P0..P4）、防抖冷却、Single-Flight 互斥锁 execution_lock()
   cognitive/
-    llm_router.py                # 多模型路由（OpenAI 兼容 / Anthropic / Gemini / 免 Key agy_cli、异常类名诊断、非 root 安全探测）
+    llm_router.py                # 多模型路由（OpenAI 兼容 / Anthropic / Gemini / 免 Key agy_cli、异常类名诊断）
     prompts.py                   # 纯英文 Chief Trader（按策略风格动态组装）与 Helper 系统提示词
     trader_agent.py              # 上下文组装 -> LLM (300s 超时) -> RiskEngine -> IBroker 决策闭环
     reflection_worker.py         # 异步平仓复盘（MAE/MFE/R 倍数）与最近 3 + 同状态 2 经验检索（模式内隔离）
@@ -85,18 +85,10 @@ backend/tests/
   test_phase2_perception_and_paper.py # 指标、Token 预算、PaperBroker 全生命周期
   test_phase3_5_agent_and_live.py     # 调度锁、TraderAgent 闭环、实盘回滚与先挂后撤、对账容灾、纯英文 Prompt、新闻降频
   test_phase4_api_e2e.py              # FastAPI + JWT + WS + Kill Switch + 端口递增 + 代理 + 策略预设
-  test_agy_cli_provider.py            # agy_cli 免 Key 无头模式、300s 超时诊断、非 root PermissionError 安全探测
+  test_agy_cli_provider.py            # agy_cli 免 Key 无头模式、300s 超时诊断
   test_capital_transfers.py           # 币安专属账户自动初始化、多类型资金流水幂等同步、NAV/TWR 零稀释、防误熔断与手动接口移除
   test_crash_recovery.py              # 重启恢复、单实例 flock、stop 排空在途 AI/网络任务
   test_database_reset.py              # 分层数据库重置（LIVE_LEDGER / ALL_LEDGERS / FACTORY_RESET）、优雅排空与持仓拦截
-  test_release_deploy.py              # Release 工作流、systemd 模板与 upgrade.sh 无损升级校验
-
-.github/workflows/release.yml         # push main / v* 自动跑 pytest、Bun 构建并发布 trade-agent-bundle.tar.gz
-
-deploy/
-  install.sh                          # 免构建一键安装（支持 .venv 与 systemd）
-  upgrade.sh                          # 优雅停机 -> SHA256 校验 -> 仅覆盖程序保留 data/ 与 .env -> 智能 pip 同步 -> 健康检查
-  trade-agent.service                 # systemd 单元模板（KillMode=process + TimeoutStopSec=infinity）
 ```
 
 ---
@@ -122,9 +114,8 @@ deploy/
    - **先挂后撤（Place-Before-Cancel）**：`update_tpsl` 更新止损必须先提交新 `STOP_MARKET` 单，再撤旧止损单。
    - **SQLite 外键写入顺序**：启用 `PRAGMA foreign_keys = ON`，落库任何关联 `position_id` 的订单前**必须先执行 `upsert_position()` 再执行 `upsert_order()`**。
 
-5. **`agy_cli` 无头调用工作目录隔离与非 root 安全探测**
+5. **`agy_cli` 无头调用工作目录隔离**
    - `_call_agy_cli()` **必须**在空的 `tempfile.TemporaryDirectory`（`cwd=tmp_cwd`）内运行 `agy`，设置 `AGY_CLI_NONINTERACTIVE_HEADLESS=true` 与 `--sandbox`；严禁把 `cwd` 设为项目仓库根目录（否则会自动加载本 `AGENTS.md` 并扫描项目代码）。
-   - 所有针对 `/root/.gemini` 或用户家目录的探测必须经 `_safe_exists()` / `is_agy_auth_ready()` 捕获 `OSError`/`PermissionError`，确保非 root 用户与 CI Runner 正常运行。
 
 6. **密钥安全、代理隔离与轻量化约束**
    - 交易所与大模型密钥及代理地址（`proxy_url_enc`）入库前必须经 `SecretBox.encrypt()` 加密，API 响应仅返回脱敏值。

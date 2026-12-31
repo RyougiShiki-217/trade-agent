@@ -16,7 +16,7 @@
 
 | 维度 | 说明 |
 | :--- | :--- |
-| **Linux (`x86_64` / `ARM64`)** | 生产首选：完整支持 GitHub Release 免构建一键安装/升级、`systemd` 开机自启与崩溃拉起 |
+| **Linux (`x86_64` / `ARM64`)** | 生产首选：使用 `./start.sh` / `./stop.sh` 守护运行（可按需自配 `systemd`） |
 | **macOS (Apple Silicon / Intel)** | 原生支持：使用 `./start.sh` / `./stop.sh`（或自配 `launchd`），支持本地 `agy_cli` |
 | **Windows** | 推荐在 **WSL2 (Ubuntu)** 内按 Linux 方式部署（主进程依赖 POSIX `fcntl.flock` 与 Bash 脚本） |
 | **轻量硬件** (`1 vCPU / 2 GB RAM` + Swap) | 仅使用外部 LLM API Key，白名单 `2~3` 个主流币 |
@@ -24,40 +24,7 @@
 | **宽松扩展** (`4 vCPU / 8 GB RAM+`) | 白名单扩至 `8~10+` 币种，或同机合部署其他个人服务 |
 | **网络与流量**（默认 3 币种） | 带宽 `>= 10~30 Mbps` 即可；月流量约 `100~300 GB`（扩至 8~10 币建议 `>= 1~2 TB`） |
 
-## 方式一：免构建一键部署与升级（推荐 · Linux + GitHub Release + systemd）
-
-每次推送到 `main`（或打 `v*` 标签）时，GitHub Actions 会自动在云端运行全量 `pytest` 并用 Bun 预编译前端，发布 `trade-agent-bundle.tar.gz` 至 **GitHub Releases**。**目标服务器无需安装 Git、Bun 或进行本地构建。**
-
-```bash
-# 安装系统前提（Python >= 3.11、venv、curl、tar 与 NTP 时间同步）
-sudo apt update && sudo apt install -y python3 python3-venv curl tar chrony
-sudo systemctl enable --now chrony
-
-# 公开仓库一键安装（默认目录 /opt/trade-agent，自动启用 systemd）
-curl -fsSL https://raw.githubusercontent.com/RyougiShiki-217/trade-agent/main/deploy/install.sh | bash
-
-# 私有仓库安装（先设置只读 Token）
-# export GITHUB_TOKEN=ghp_xxxxxxxx
-# curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
-#   https://raw.githubusercontent.com/RyougiShiki-217/trade-agent/main/deploy/install.sh | bash
-```
-
-可选环境变量：`INSTALL_DIR=/path/to/dir`、`USE_VENV=0`（改用系统 pip）、`USE_SYSTEMD=0`（仅用 `start.sh` 启动）。
-
-```bash
-# 一键无损升级（优雅停机排空 -> SHA256 校验 -> 仅覆盖程序保留 data/ 与 .env -> 依赖变化才跑 pip -> 重启健康检查）
-/opt/trade-agent/deploy/upgrade.sh
-
-# 回滚到指定历史标签
-/opt/trade-agent/deploy/upgrade.sh v0.1.0
-
-# systemd 常用命令
-systemctl status trade-agent
-systemctl restart trade-agent     # KillMode=process + TimeoutStopSec=infinity，优雅等待在途 AI/网络任务结束
-journalctl -u trade-agent -f
-```
-
-## 方式二：源码部署（Linux / macOS / WSL2 开发调试）
+## 部署与启动（Linux / macOS / WSL2）
 
 ```bash
 # 1. 安装后端依赖（建议虚拟环境；专用单机也可使用 pip3 install --break-system-packages -e ./backend）
@@ -67,7 +34,7 @@ pip install -e ./backend
 # 2. 构建静态前端（需先安装 Bun: https://bun.sh）
 cd frontend && bun install && bun run build && cd ..
 
-# 3. 后台守护启动（自动识别 .venv；8000 被占用自动向后递增；日志写入 data/server.log）
+# 3. 后台守护启动（8000 被占用自动向后递增；日志写入 data/server.log）
 ./start.sh
 
 # 4. 优雅停止（阻塞等待全部在途 AI 推理、复盘与网络请求完成再退出，不强杀）

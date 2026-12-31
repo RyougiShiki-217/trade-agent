@@ -54,14 +54,9 @@ if check_already_running; then
   exit 0
 fi
 
-PYTHON_BIN="python3"
-if [[ -x "$ROOT_DIR/.venv/bin/python3" ]]; then
-  PYTHON_BIN="$ROOT_DIR/.venv/bin/python3"
-fi
-
 rm -f "$PORT_FILE"
 cd "$ROOT_DIR/backend"
-nohup "$PYTHON_BIN" -m app.main "${APP_ARGS[@]}" </dev/null >> "$TRADE_AGENT_DATA_DIR/server.log" 2>&1 &
+nohup python3 -m app.main "${APP_ARGS[@]}" </dev/null >> "$TRADE_AGENT_DATA_DIR/server.log" 2>&1 &
 new_pid=$!
 echo "$new_pid" > "$PID_FILE"
 chosen_port="?"

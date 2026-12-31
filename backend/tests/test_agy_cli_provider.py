@@ -10,14 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.cognitive.llm_router import (
-    LLMRouter,
-    build_agy_env,
-    is_agy_auth_ready,
-    normalize_agy_model,
-    resolve_agy_binary,
-    resolve_agy_home,
-)
+from app.cognitive.llm_router import LLMRouter, normalize_agy_model, resolve_agy_binary
 from app.cognitive.reflection_worker import ReflectionWorker
 from app.config import SecretBox
 from app.db.database import Database
@@ -279,27 +272,9 @@ print('{"status":"SUCCESS","structured_output":{"ok":true,"reply":"ok"}}')
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setenv("HOME", "/")
     assert resolve_agy_binary(str(fake_agy)) == str(fake_agy)
-    # Default probe should also succeed if /root/.local/bin/agy exists and is accessible
-    try:
-        has_root_agy = os.getuid() == 0 and Path("/root/.local/bin/agy").is_file()
-    except OSError:
-        has_root_agy = False
-    if has_root_agy:
+    # Default probe should also succeed if /root/.local/bin/agy exists on this machine
+    if Path("/root/.local/bin/agy").is_file():
         assert resolve_agy_binary(None) == "/root/.local/bin/agy"
-
-    # Non-root PermissionError regression check on /root/.gemini probes
-    orig_exists = Path.exists
-
-    def _deny_root_exists(self: Path) -> bool:
-        if str(self).startswith("/root/.gemini"):
-            raise PermissionError(13, "Permission denied", str(self))
-        return orig_exists(self)
-
-    with monkeypatch.context() as m:
-        m.setattr(Path, "exists", _deny_root_exists)
-        m.setenv("HOME", str(tmp_path / "nonroot_home"))
-        assert resolve_agy_home(str(fake_agy))
-        assert is_agy_auth_ready(str(fake_agy)) is False
 
     app = create_app(db_path=tmp_path / "status_agy.db", data_dir=tmp_path, offline=True)
     with TestClient(app) as client:
@@ -504,53 +479,3 @@ async def test_chief_trader_300s_timeout_and_nonempty_error_formatting(
         assert seen_agent_timeouts == [300.0]
     finally:
         await db.close()
-
-
-def test_resolve_agy_home_and_build_agy_env_dbus_xdg(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # HOME points to an empty .gemini dir, while agy binary lives under <real_user>/.local/bin/agy
-    empty_home = tmp_path / "empty_home"
-    (empty_home / ".gemini").mkdir(parents=True)
-
-    user_home = tmp_path / "alice"
-    agy_bin = user_home / ".local" / "bin" / "agy"
-    agy_bin.parent.mkdir(parents=True)
-    _write_mock_agy(agy_bin, "print('ok')")
-    (user_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
-
-    rt_root = tmp_path / "run_user"
-    uid = os.getuid()
-    rt_dir = rt_root / str(uid)
-    rt_dir.mkdir(parents=True)
-    (rt_dir / "bus").write_text("", encoding="utf-8")
-
-    monkeypatch.setenv("HOME", str(empty_home))
-    monkeypatch.delenv("AGY_HOME", raising=False)
-    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
-    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
-
-    # Prefer home containing .gemini/antigravity-cli over empty .gemini
-    assert resolve_agy_home(str(agy_bin)) == str(user_home)
-
-    env = build_agy_env(str(agy_bin), headless=True, runtime_root=rt_root)
-    assert env["HOME"] == str(user_home)
-    assert env["AGY_CLI_NONINTERACTIVE_HEADLESS"] == "true"
-    assert env["XDG_CONFIG_HOME"] == str(user_home / ".config")
-    assert env["XDG_DATA_HOME"] == str(user_home / ".local" / "share")
-    assert env["XDG_CACHE_HOME"] == str(user_home / ".cache")
-    assert env["XDG_RUNTIME_DIR"] == str(rt_dir)
-    assert env["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={rt_dir / 'bus'}"
-
-    # Explicitly set env vars must be preserved untouched
-    monkeypatch.setenv("XDG_RUNTIME_DIR", "/custom/rt")
-    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/custom/bus")
-    monkeypatch.setenv("XDG_CONFIG_HOME", "/custom/cfg")
-    env2 = build_agy_env(str(agy_bin), headless=False, runtime_root=rt_root)
-    assert env2["XDG_RUNTIME_DIR"] == "/custom/rt"
-    assert env2["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/custom/bus"
-    assert env2["XDG_CONFIG_HOME"] == "/custom/cfg"
-    assert "AGY_CLI_NONINTERACTIVE_HEADLESS" not in env2
