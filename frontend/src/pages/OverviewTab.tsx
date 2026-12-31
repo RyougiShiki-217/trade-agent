@@ -268,24 +268,6 @@ export function OverviewTab({
         </div>
       </div>
 
-      <div className="card">
-        <div className="card-title">
-          <span>实时标记价格</span>
-          <RefreshCw size={13} className="text-dim" />
-        </div>
-        {Object.keys(summary.mark_prices).length === 0 ? (
-          <div className="empty-state">尚未收到实时行情报价</div>
-        ) : (
-          <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
-            {Object.entries(summary.mark_prices).map(([sym, price]) => (
-              <div key={sym} className="mono" style={{ padding: "6px 12px", background: "var(--bg)", borderRadius: 8, border: "1px solid var(--border)" }}>
-                <strong>{sym}</strong>: {price}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
       {killOpen && (
         <div className="modal-backdrop">
           <div className="modal">
