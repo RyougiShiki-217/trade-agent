@@ -12,7 +12,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import deque
 from datetime import datetime, timezone
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -132,6 +132,17 @@ DEFAULT_RSS_FEEDS = [
 
 SummarizeCallback = Callable[[list[str]], Awaitable[MacroHazardState | None]]
 BlackSwanCallback = Callable[[MacroHazardState], Awaitable[None]]
+BufferUpdateCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+def _split_headline(headline: str) -> tuple[str, str]:
+    if headline.startswith("["):
+        end = headline.find("]")
+        if end > 1:
+            source = headline[1:end].strip() or "RSS"
+            title = headline[end + 1 :].strip()
+            return source, title or headline
+    return "RSS", headline
 
 
 def _local_tag(tag: str) -> str:
@@ -220,6 +231,7 @@ class NewsMacroWorker:
         self,
         summarize_fn: SummarizeCallback | None = None,
         on_black_swan: BlackSwanCallback | None = None,
+        on_buffer_update: BufferUpdateCallback | None = None,
         poll_interval_sec: float = 300.0,
         active_recon_interval_sec: float = 3600.0,
         critical_cooldown_sec: float = 1800.0,
@@ -231,6 +243,7 @@ class NewsMacroWorker:
     ) -> None:
         self.summarize_fn = summarize_fn
         self.on_black_swan = on_black_swan
+        self.on_buffer_update = on_buffer_update
         self.poll_interval_sec = poll_interval_sec
         self.active_recon_interval_sec = active_recon_interval_sec
         self.critical_cooldown_sec = critical_cooldown_sec
@@ -242,36 +255,111 @@ class NewsMacroWorker:
         self.state = MacroHazardState()
         self._seen_hashes: set[str] = set()
         self._news_buffer: deque[str] = deque(maxlen=buffer_maxlen)
+        self._buffer_received_at: dict[str, str] = {}
+        self._last_poll_at: str | None = None
+        self._last_consumed_at: str | None = None
+        self._last_consumed_count: int = 0
+        self._last_consume_reason: str | None = None
         self._last_recon_mono: float = 0.0
         self._last_critical_mono: float = 0.0
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
-    def drain_news_buffer(self) -> list[str]:
+    def drain_news_buffer(self, *, reason: str | None = None) -> list[str]:
         """Pop and return all buffered headlines from memory, clearing the container."""
         items = list(self._news_buffer)
         self._news_buffer.clear()
+        self._buffer_received_at.clear()
+        if items:
+            self._last_consumed_at = utc_now_iso()
+            self._last_consumed_count = len(items)
+            self._last_consume_reason = reason or "CONSUMED"
         return items
+
+    def get_buffer_snapshot(self) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot of the in-memory news buffer (newest first)."""
+        items: list[dict[str, Any]] = []
+        for headline in reversed(list(self._news_buffer)):
+            source, title = _split_headline(headline)
+            items.append(
+                {
+                    "headline": headline,
+                    "source": source,
+                    "title": title,
+                    "is_critical": is_critical_headline(headline),
+                    "buffered_at": self._buffer_received_at.get(headline),
+                }
+            )
+        next_consume_in_sec: int | None
+        if self._last_recon_mono <= 0.0:
+            next_consume_in_sec = None
+        else:
+            remaining = self.active_recon_interval_sec - (time.monotonic() - self._last_recon_mono)
+            next_consume_in_sec = max(0, int(round(remaining)))
+        return {
+            "count": len(items),
+            "capacity": self.buffer_maxlen,
+            "poll_interval_sec": int(self.poll_interval_sec),
+            "consume_interval_sec": int(self.active_recon_interval_sec),
+            "last_poll_at": self._last_poll_at,
+            "last_consumed_at": self._last_consumed_at,
+            "last_consumed_count": self._last_consumed_count,
+            "last_consume_reason": self._last_consume_reason,
+            "next_consume_in_sec": next_consume_in_sec,
+            "items": items,
+        }
+
+    async def _emit_buffer_update(self) -> None:
+        if self.on_buffer_update is None:
+            return
+        try:
+            await self.on_buffer_update(self.get_buffer_snapshot())
+        except Exception as exc:
+            logger.debug("News buffer update callback failed (fail-open): %s", exc)
+
+    def wake_poll(self) -> None:
+        """Interrupt the idle sleep between polls so a newly started engine fetches immediately."""
+        if not self.offline and self._task is not None and not self._task.done():
+            self._wake_event.set()
 
     async def start(self) -> None:
         if self.offline or (self._task is not None and not self._task.done()):
             return
         self._stop_event.clear()
+        self._wake_event.clear()
         self._task = asyncio.create_task(self._loop(), name="news-macro-worker")
 
     async def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         if self._task is not None:
             await self._task
             self._task = None
 
     async def _loop(self) -> None:
         while not self._stop_event.is_set():
+            self._wake_event.clear()
             await self.refresh_once()
+            if self._stop_event.is_set():
+                break
+            stop_task = asyncio.create_task(self._stop_event.wait())
+            wake_task = asyncio.create_task(self._wake_event.wait())
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self.poll_interval_sec)
-            except asyncio.TimeoutError:
-                continue
+                _done, pending = await asyncio.wait(
+                    {stop_task, wake_task},
+                    timeout=self.poll_interval_sec,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            except asyncio.CancelledError:
+                stop_task.cancel()
+                wake_task.cancel()
+                await asyncio.gather(stop_task, wake_task, return_exceptions=True)
+                raise
 
     async def refresh_once(self) -> MacroHazardState:
         if self.offline:
@@ -285,16 +373,25 @@ class NewsMacroWorker:
             self.state.fear_greed_label = fng_label
 
         fresh_headlines = await self._fetch_filtered_headlines()
+        now_iso = utc_now_iso()
+        self._last_poll_at = now_iso
         if fresh_headlines:
             existing = set(self._news_buffer)
             for h in fresh_headlines:
                 if h not in existing:
                     self._news_buffer.append(h)
+                    self._buffer_received_at[h] = now_iso
                     existing.add(h)
+            buffered_set = set(self._news_buffer)
+            if len(self._buffer_received_at) > len(buffered_set):
+                self._buffer_received_at = {
+                    k: v for k, v in self._buffer_received_at.items() if k in buffered_set
+                }
 
         # Empty-container guard: never wake Helper when there are no new buffered items
         if not self._news_buffer:
-            self.state.updated_at = utc_now_iso()
+            self.state.updated_at = now_iso
+            await self._emit_buffer_update()
             return self.state
 
         if self._stop_event.is_set():
@@ -310,11 +407,13 @@ class NewsMacroWorker:
             or (now_mono - self._last_critical_mono >= self.critical_cooldown_sec)
         )
         if self.summarize_fn is not None and (due_fixed or critical_ready):
-            batch = self.drain_news_buffer()
+            reason = "CRITICAL_FALLBACK" if (critical_ready and not due_fixed) else "SCHEDULED_1H"
+            batch = self.drain_news_buffer(reason=reason)
             # Advance timers unconditionally before calling Helper to avoid 5m failure retry loops
             self._last_recon_mono = now_mono
             if critical_ready and not due_fixed:
                 self._last_critical_mono = now_mono
+            await self._emit_buffer_update()
             try:
                 new_state = await self.summarize_fn(batch)
                 if new_state is not None:
@@ -331,7 +430,8 @@ class NewsMacroWorker:
             except Exception as exc:
                 logger.warning("News summarization failed (fail-open): %s", exc)
         else:
-            self.state.updated_at = utc_now_iso()
+            self.state.updated_at = now_iso
+            await self._emit_buffer_update()
         return self.state
 
     async def fetch_symbol_search_headlines(self, query: str, limit: int = 5) -> list[str]:

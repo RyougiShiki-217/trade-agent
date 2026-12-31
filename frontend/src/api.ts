@@ -152,6 +152,29 @@ export interface ActivePosition {
   }[];
 }
 
+export interface NewsBufferItem {
+  headline: string;
+  source: string;
+  title: string;
+  is_critical: boolean;
+  buffered_at: string | null;
+}
+
+export interface NewsBufferSnapshot {
+  count: number;
+  capacity: number;
+  poll_interval_sec: number;
+  consume_interval_sec: number;
+  last_poll_at: string | null;
+  last_consumed_at: string | null;
+  last_consumed_count: number;
+  last_consume_reason: string | null;
+  next_consume_in_sec: number | null;
+  offline_mode?: boolean;
+  engine_active?: boolean;
+  items: NewsBufferItem[];
+}
+
 export interface DecisionLog {
   id: number;
   role: string;
@@ -174,11 +197,21 @@ export interface DecisionLog {
     ok: boolean;
     detail?: string;
   }[];
+  consumed_news?: string[];
   prompt_tokens: number;
   completion_tokens: number;
   latency_ms: number;
   status: string;
   created_at: string;
+}
+
+export interface DecisionLogPage {
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  role_group: "all" | "chief" | "helper";
+  items: DecisionLog[];
 }
 
 export async function apiFetch<T = any>(path: string, opts: RequestInit = {}): Promise<T> {

@@ -641,6 +641,9 @@ async def test_anomaly_flash_web_recon_enriches_chief_and_fails_open(tmp_path: P
         assert total == 4  # 1 ANOMALY_WEB_RECON + 3 CHIEF_TRADER
         chief_logs = [l for l in logs if l["role"] == "CHIEF_TRADER"]
         assert len(chief_logs) == 3 and all(l["status"] == "SUCCESS" for l in chief_logs)
+        recon_logs = [l for l in logs if l["trigger_type"] == "ANOMALY_WEB_RECON"]
+        assert len(recon_logs) == 1
+        assert "[QuickSearch] SOL network congestion reported on mainnet" in recon_logs[0]["consumed_news"]
     finally:
         await db.close()
 
@@ -834,8 +837,14 @@ async def test_news_worker_throttles_routine_headlines_and_skips_when_stopped() 
         seen_batches.append(batch)
         return MacroHazardState()
 
+    buffer_snapshots: list[dict[str, Any]] = []
+
+    async def capture_snapshot(snap: dict[str, Any]) -> None:
+        buffer_snapshots.append(snap)
+
     worker = NewsMacroWorker(
         summarize_fn=fake_summarize,
+        on_buffer_update=capture_snapshot,
         poll_interval_sec=300.0,
         active_recon_interval_sec=3600.0,
         critical_cooldown_sec=1800.0,
@@ -849,6 +858,9 @@ async def test_news_worker_throttles_routine_headlines_and_skips_when_stopped() 
     await worker.refresh_once()
     assert len(seen_batches) == 0
     assert len(worker._news_buffer) == 0
+    assert len(buffer_snapshots) == 1
+    assert buffer_snapshots[-1]["count"] == 0
+    assert buffer_snapshots[-1]["last_poll_at"] is not None
 
     # 2. Routine & media-clickbait headlines stay buffered in memory (0 LLM calls before 1h)
     worker._last_recon_mono = _time.monotonic()
@@ -862,8 +874,17 @@ async def test_news_worker_throttles_routine_headlines_and_skips_when_stopped() 
     await worker.refresh_once()
     assert len(seen_batches) == 0
     assert len(worker._news_buffer) == 3
+    snap2 = worker.get_buffer_snapshot()
+    assert snap2["count"] == 3 and snap2["capacity"] == 4
+    # Newest item first with parsed source/title/buffered_at
+    assert snap2["items"][0]["source"] == "Cointelegraph"
+    assert snap2["items"][0]["title"] == "Crypto market crash sparks liquidation fears"
+    assert snap2["items"][0]["is_critical"] is False
+    assert snap2["items"][0]["buffered_at"] is not None
+    assert snap2["next_consume_in_sec"] is not None
+    assert len(buffer_snapshots) == 2
 
-    # 3. Bounded deque drops oldest when exceeding maxlen (4)
+    # 3. Bounded deque drops oldest when exceeding maxlen (4) and prunes metadata dict
     headline_queue.append(
         [
             "[TheBlock] Solana DEX volume hits weekly high",
@@ -874,6 +895,8 @@ async def test_news_worker_throttles_routine_headlines_and_skips_when_stopped() 
     assert len(seen_batches) == 0
     assert len(worker._news_buffer) == 4
     assert "[CoinDesk] Bitcoin staking reward program expands" not in worker._news_buffer
+    assert "[CoinDesk] Bitcoin staking reward program expands" not in worker._buffer_received_at
+    assert len(worker._buffer_received_at) == 4
 
     # 4. Truly critical headline wakes Helper immediately and drains buffered items together
     headline_queue.append(["[Decrypt] USDT depegged on major venues"])
@@ -881,12 +904,21 @@ async def test_news_worker_throttles_routine_headlines_and_skips_when_stopped() 
     assert len(seen_batches) == 1
     assert "[Decrypt] USDT depegged on major venues" in seen_batches[0]
     assert len(worker._news_buffer) == 0
+    assert len(worker._buffer_received_at) == 0
+    snap4 = worker.get_buffer_snapshot()
+    assert snap4["count"] == 0
+    assert snap4["last_consumed_count"] == 4
+    assert snap4["last_consume_reason"] == "CRITICAL_FALLBACK"
+    assert snap4["last_consumed_at"] is not None
 
     # 5. Second critical headline within 30m cooldown stays buffered (no spam)
     headline_queue.append(["[CoinDesk] Major bridge exploit drains $50M"])
     await worker.refresh_once()
     assert len(seen_batches) == 1
     assert len(worker._news_buffer) == 1
+    snap5 = worker.get_buffer_snapshot()
+    assert snap5["items"][0]["is_critical"] is True
+    assert snap5["items"][0]["source"] == "CoinDesk"
 
     # 6. After 1h (3600s) fixed interval arrives, Helper consumes buffered headlines
     worker._last_recon_mono = _time.monotonic() - 3605.0
@@ -894,6 +926,17 @@ async def test_news_worker_throttles_routine_headlines_and_skips_when_stopped() 
     assert len(seen_batches) == 2
     assert seen_batches[1] == ["[CoinDesk] Major bridge exploit drains $50M"]
     assert len(worker._news_buffer) == 0
+    snap6 = worker.get_buffer_snapshot()
+    assert snap6["last_consumed_count"] == 1
+    assert snap6["last_consume_reason"] == "SCHEDULED_1H"
+    prev_consumed_at = snap6["last_consumed_at"]
+
+    # Empty drain must NOT overwrite previous consumption stats
+    assert worker.drain_news_buffer(reason="ANOMALY_RECON") == []
+    snap_after_empty = worker.get_buffer_snapshot()
+    assert snap_after_empty["last_consumed_count"] == 1
+    assert snap_after_empty["last_consume_reason"] == "SCHEDULED_1H"
+    assert snap_after_empty["last_consumed_at"] == prev_consumed_at
 
     # 7. Even when 1h timer is overdue again, EMPTY container skips Helper
     worker._last_recon_mono = _time.monotonic() - 3605.0
@@ -914,3 +957,4 @@ async def test_news_worker_throttles_routine_headlines_and_skips_when_stopped() 
     headline_queue.append(["[Fed] Federal Reserve issues FOMC statement on emergency rate cut"])
     await worker.refresh_once()
     assert len(seen_batches) == 2
+    assert len(buffer_snapshots) == 8

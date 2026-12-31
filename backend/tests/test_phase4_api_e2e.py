@@ -797,3 +797,253 @@ async def test_strategy_style_presets_migration_and_api_switching(tmp_path: Path
         assert r_custom_keep.status_code == 200
         assert r_custom_keep.json()["capital_mode"] == CapitalMode.SIMPLE.value
         assert r_custom_keep.json()["risk_params"]["max_leverage"] == 8
+
+
+def test_news_buffer_api_and_ws_live_stream(tmp_path: Path) -> None:
+    import time as _time
+    from app.domain.enums import EngineState
+    from app.domain.models import MacroHazardState
+
+    app = create_app(
+        db_path=tmp_path / "news_buf.db",
+        data_dir=tmp_path,
+        offline=True,
+    )
+
+    with TestClient(app) as client:
+        assert client.get("/api/news/buffer").status_code == 401
+        r_setup = client.post(
+            "/api/auth/setup", json={"password": "testpass123", "confirm_password": "testpass123"}
+        )
+        assert r_setup.status_code == 200
+        token = r_setup.json()["token"]
+
+        r0 = client.get("/api/news/buffer")
+        assert r0.status_code == 200
+        d0 = r0.json()
+        assert d0["count"] == 0
+        assert d0["capacity"] == 30
+        assert d0["offline_mode"] is True
+        assert d0["engine_active"] is False
+        assert d0["items"] == []
+        for field in (
+            "poll_interval_sec",
+            "consume_interval_sec",
+            "last_poll_at",
+            "last_consumed_at",
+            "last_consumed_count",
+            "last_consume_reason",
+            "next_consume_in_sec",
+        ):
+            assert field in d0
+
+        orch = app.state.orchestrator
+        worker = orch.news_worker
+        worker.offline = False
+        orch.offline = False
+        batches = [
+            ["[CoinDesk] Bitcoin ETF inflows rise steadily"],
+            ["[Decrypt] USDT depegged briefly across venues"],
+        ]
+
+        async def fake_fng() -> tuple[int | None, str | None]:
+            return 60, "Greed"
+
+        async def fake_fetch() -> list[str]:
+            return batches.pop(0) if batches else []
+
+        async def fake_summarize(_batch: list[str]) -> MacroHazardState:
+            return MacroHazardState()
+
+        worker._fetch_fear_greed = fake_fng  # type: ignore[method-assign]
+        worker._fetch_filtered_headlines = fake_fetch  # type: ignore[method-assign]
+        worker.summarize_fn = fake_summarize
+        worker._last_recon_mono = _time.monotonic()
+
+        with client.websocket_connect(f"/ws/stream?token={token}") as ws:
+            async def _run_polls() -> None:
+                await orch.repo.update_config(engine_state=EngineState.RUNNING)
+                await worker.refresh_once()
+                await worker.refresh_once()
+
+            assert client.portal is not None
+            client.portal.call(_run_polls)
+            msg1 = ws.receive_json()
+            assert msg1["type"] == "news_buffer"
+            assert msg1["data"]["count"] == 1
+            assert msg1["data"]["engine_active"] is True
+            assert msg1["data"]["offline_mode"] is False
+            assert msg1["data"]["items"][0]["source"] == "CoinDesk"
+            assert msg1["data"]["items"][0]["title"] == "Bitcoin ETF inflows rise steadily"
+            assert msg1["data"]["items"][0]["is_critical"] is False
+
+            msg2 = ws.receive_json()
+            assert msg2["type"] == "news_buffer"
+            assert msg2["data"]["count"] == 0
+            assert msg2["data"]["last_consumed_count"] == 2
+            assert msg2["data"]["last_consume_reason"] == "CRITICAL_FALLBACK"
+
+        r_after = client.get("/api/news/buffer").json()
+        assert r_after["count"] == 0
+        assert r_after["last_consumed_count"] == 2
+        assert r_after["last_consume_reason"] == "CRITICAL_FALLBACK"
+
+
+def test_decision_logs_role_separation_pagination_and_consumed_news(tmp_path: Path) -> None:
+    import sqlite3
+    from app.cognitive.llm_router import LLMCallResult
+    from app.domain.enums import DecisionRole, EngineState, ExecutionMode
+    from app.domain.models import LLMConfig, LLMProviderSlot
+    from app.domain.schemas import NewsHazardOutput
+
+    # 1. Legacy DB without consumed_news_json column migrates idempotently
+    legacy_db = tmp_path / "legacy_logs.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.execute(
+        """
+        CREATE TABLE ai_decision_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            mode TEXT NOT NULL,
+            role TEXT NOT NULL,
+            trigger_type TEXT NOT NULL,
+            trigger_summary TEXT NOT NULL,
+            model_name TEXT NOT NULL,
+            market_assessment TEXT,
+            inner_monologue TEXT,
+            raw_actions_json TEXT,
+            risk_audit_json TEXT,
+            execution_results_json TEXT,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    app = create_app(db_path=legacy_db, data_dir=tmp_path, offline=True)
+    with TestClient(app) as client:
+        r_setup = client.post(
+            "/api/auth/setup", json={"password": "testpass123", "confirm_password": "testpass123"}
+        )
+        assert r_setup.status_code == 200
+        token = r_setup.json()["token"]
+
+        # Verify column exists after migration
+        conn_check = sqlite3.connect(legacy_db)
+        cols = {row[1] for row in conn_check.execute("PRAGMA table_info(ai_decision_logs)").fetchall()}
+        conn_check.close()
+        assert "consumed_news_json" in cols
+
+        orch = app.state.orchestrator
+
+        async def mock_helper_invoke(
+            slot,
+            system_prompt,
+            user_prompt,
+            schema,
+            temperature=0.1,
+            enable_web_search=False,
+            timeout_sec=None,
+        ):
+            parsed = NewsHazardOutput(
+                hazard_level="NORMAL",
+                summary="Routine crypto headlines digested.",
+                confidence=0.9,
+            )
+            return LLMCallResult(
+                parsed=parsed,
+                raw_text="{}",
+                model_name="mock-helper",
+                prompt_tokens=100,
+                completion_tokens=40,
+                cached_tokens=0,
+                latency_ms=120,
+                status="SUCCESS",
+            )
+
+        orch.llm_router.invoke_structured = mock_helper_invoke  # type: ignore[method-assign]
+        consumed_batch = [
+            "[CoinDesk] Bitcoin ETF inflows rise steadily",
+            "[Fed] Federal Reserve releases monetary policy report",
+        ]
+
+        # 2. Verify _summarize_news persists & broadcasts consumed_news over WS
+        with client.websocket_connect(f"/ws/stream?token={token}") as ws:
+            async def _run_summary() -> None:
+                await orch.repo.update_config(
+                    engine_state=EngineState.RUNNING,
+                    llm_config=LLMConfig(
+                        chief=LLMProviderSlot(provider="agy_cli", model="default", base_url="agy", api_key_enc=None),
+                        helper=LLMProviderSlot(provider="agy_cli", model="default", base_url="agy", api_key_enc=None),
+                    ),
+                )
+                await orch._summarize_news(consumed_batch)
+
+            assert client.portal is not None
+            client.portal.call(_run_summary)
+            ws_msg = ws.receive_json()
+            assert ws_msg["type"] == "decision_log"
+            assert ws_msg["data"]["role"] == DecisionRole.HELPER_NEWS.value
+            assert ws_msg["data"]["consumed_news"] == consumed_batch
+
+        # 3. Seed 13 CHIEF_TRADER + 11 extra helper logs (total 12 helper logs incl. the 1 above)
+        async def _seed_logs() -> None:
+            for i in range(13):
+                await orch.repo.insert_decision_log(
+                    mode=ExecutionMode.PAPER,
+                    role=DecisionRole.CHIEF_TRADER.value,
+                    trigger_type="ADAPTIVE_HEARTBEAT",
+                    trigger_summary=f"chief-{i}",
+                    model_name="mock-chief",
+                )
+            for i in range(6):
+                await orch.repo.insert_decision_log(
+                    mode=ExecutionMode.PAPER,
+                    role=DecisionRole.HELPER_NEWS.value,
+                    trigger_type="MACRO_WEB_RECON",
+                    trigger_summary=f"helper-news-{i}",
+                    model_name="mock-helper",
+                    consumed_news=[f"[TheBlock] Headline {i}"],
+                )
+            for i in range(5):
+                await orch.repo.insert_decision_log(
+                    mode=ExecutionMode.PAPER,
+                    role=DecisionRole.HELPER_REFLECTION.value,
+                    trigger_type="ORDER_FILL_OR_CLOSE",
+                    trigger_summary=f"helper-ref-{i}",
+                    model_name="mock-helper",
+                )
+
+        assert client.portal is not None
+        client.portal.call(_seed_logs)
+
+        # Chief pagination (default page_size=10)
+        c1 = client.get("/api/logs/decisions?role_group=chief&page=1").json()
+        c2 = client.get("/api/logs/decisions?role_group=chief&page=2").json()
+        assert c1["total"] == 13 and c1["page_size"] == 10 and c1["total_pages"] == 2
+        assert len(c1["items"]) == 10 and len(c2["items"]) == 3
+        assert all(it["role"] == "CHIEF_TRADER" for it in c1["items"] + c2["items"])
+        c_ids = [it["id"] for it in c1["items"] + c2["items"]]
+        assert c_ids == sorted(c_ids, reverse=True) and len(set(c_ids)) == 13
+
+        # Helper pagination (combines HELPER_NEWS + HELPER_REFLECTION, default page_size=10)
+        h1 = client.get("/api/logs/decisions?role_group=helper&page=1").json()
+        h2 = client.get("/api/logs/decisions?role_group=helper&page=2").json()
+        assert h1["total"] == 12 and h1["page_size"] == 10 and h1["total_pages"] == 2
+        assert len(h1["items"]) == 10 and len(h2["items"]) == 2
+        assert all(it["role"] in ("HELPER_NEWS", "HELPER_REFLECTION") for it in h1["items"] + h2["items"])
+        h_ids = [it["id"] for it in h1["items"] + h2["items"]]
+        assert h_ids == sorted(h_ids, reverse=True) and len(set(h_ids)) == 12
+
+        # Oldest helper log is our _summarize_news log with exact consumed_news preserved
+        assert h2["items"][-1]["consumed_news"] == consumed_batch
+
+        # Default role_group=all returns combined total with page_size=10
+        a1 = client.get("/api/logs/decisions").json()
+        assert a1["total"] == 25 and a1["page_size"] == 10 and a1["total_pages"] == 3
+        assert a1["role_group"] == "all" and len(a1["items"]) == 10

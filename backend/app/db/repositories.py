@@ -954,6 +954,7 @@ class Repository:
         raw_actions: Any = None,
         risk_audit: Any = None,
         execution_results: Any = None,
+        consumed_news: list[str] | None = None,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         cached_tokens: int = 0,
@@ -967,10 +968,10 @@ class Repository:
             INSERT INTO ai_decision_logs (
                 mode, role, trigger_type, trigger_summary, model_name,
                 market_assessment, inner_monologue, raw_actions_json,
-                risk_audit_json, execution_results_json, prompt_tokens,
-                completion_tokens, cached_tokens, latency_ms,
+                risk_audit_json, execution_results_json, consumed_news_json,
+                prompt_tokens, completion_tokens, cached_tokens, latency_ms,
                 status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 mode.value,
@@ -987,6 +988,11 @@ class Repository:
                     if execution_results is not None
                     else None
                 ),
+                (
+                    json.dumps(consumed_news, ensure_ascii=False)
+                    if consumed_news is not None
+                    else None
+                ),
                 prompt_tokens,
                 completion_tokens,
                 cached_tokens,
@@ -999,24 +1005,37 @@ class Repository:
         return int(cur.lastrowid)
 
     async def list_decision_logs(
-        self, mode: ExecutionMode, page: int = 1, page_size: int = 50
+        self,
+        mode: ExecutionMode,
+        page: int = 1,
+        page_size: int = 50,
+        roles: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         offset = max(0, (page - 1) * page_size)
+        if roles:
+            ph = ",".join("?" for _ in roles)
+            where_sql = f"WHERE mode = ? AND role IN ({ph})"
+            params: tuple[Any, ...] = (mode.value, *roles)
+        else:
+            where_sql = "WHERE mode = ?"
+            params = (mode.value,)
         cur_cnt = await self.db.conn.execute(
-            "SELECT COUNT(*) FROM ai_decision_logs WHERE mode = ?",
-            (mode.value,),
+            f"SELECT COUNT(*) FROM ai_decision_logs {where_sql}",
+            params,
         )
         total = int((await cur_cnt.fetchone())[0])
         cur = await self.db.conn.execute(
-            """
+            f"""
             SELECT * FROM ai_decision_logs
-            WHERE mode = ?
+            {where_sql}
             ORDER BY id DESC LIMIT ? OFFSET ?
             """,
-            (mode.value, page_size, offset),
+            (*params, page_size, offset),
         )
         items: list[dict[str, Any]] = []
         for r in await cur.fetchall():
+            has_consumed_col = "consumed_news_json" in r.keys()
+            consumed_raw = r["consumed_news_json"] if has_consumed_col else None
             items.append(
                 {
                     "id": r["id"],
@@ -1032,6 +1051,7 @@ class Repository:
                     "execution_results": (
                         json.loads(r["execution_results_json"]) if r["execution_results_json"] else []
                     ),
+                    "consumed_news": json.loads(consumed_raw) if consumed_raw else [],
                     "prompt_tokens": r["prompt_tokens"],
                     "completion_tokens": r["completion_tokens"],
                     "cached_tokens": r["cached_tokens"],

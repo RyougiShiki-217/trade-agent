@@ -297,6 +297,7 @@ class TraderAgent:
         record = {
             "id": log_id,
             "mode": mode.value,
+            "role": DecisionRole.CHIEF_TRADER.value,
             "trigger_type": event.trigger_type.value,
             "trigger_summary": event.summary,
             "model_name": llm_res.model_name,
@@ -304,6 +305,7 @@ class TraderAgent:
             "inner_monologue": llm_res.parsed.inner_monologue if llm_res.parsed else llm_res.error,
             "risk_audit": risk_audit_list,
             "execution_results": exec_results,
+            "consumed_news": [],
             "latency_ms": llm_res.latency_ms,
             "status": llm_res.status,
             "created_at": utc_now_iso(),

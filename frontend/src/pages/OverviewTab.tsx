@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import { AlertTriangle, Pause, Play, RefreshCw, RotateCcw, Square, Zap } from "lucide-react";
-import { apiFetch, type DashboardSummary, type EquityPoint, type EquityTransferMarker } from "../api";
+import { apiFetch, type DashboardSummary, type EquityPoint, type EquityTransferMarker, type NewsBufferSnapshot } from "../api";
 import { EquityChart } from "../components/EquityChart";
+import { NewsBufferCard } from "../components/NewsBufferCard";
 
 const STATE_META: Record<string, { label: string; cls: string }> = {
   RUNNING: { label: "运行中", cls: "badge-green" },
@@ -16,6 +17,7 @@ export function OverviewTab({
   summary,
   points,
   transfers = [],
+  newsBuffer = null,
   onAction,
   onRefresh,
   onToast,
@@ -23,6 +25,7 @@ export function OverviewTab({
   summary: DashboardSummary;
   points: EquityPoint[];
   transfers?: EquityTransferMarker[];
+  newsBuffer?: NewsBufferSnapshot | null;
   onAction: (path: string, body?: any, okMsg?: string) => Promise<void>;
   onRefresh: () => Promise<void>;
   onToast: (msg: string) => void;
@@ -267,6 +270,8 @@ export function OverviewTab({
           {summary.macro_hazard.summary}
         </div>
       </div>
+
+      <NewsBufferCard newsBuffer={newsBuffer} defaultExpanded={true} />
 
       {killOpen && (
         <div className="modal-backdrop">

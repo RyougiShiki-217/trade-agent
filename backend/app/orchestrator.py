@@ -105,6 +105,7 @@ class TradingOrchestrator:
         self.news_worker = NewsMacroWorker(
             summarize_fn=self._summarize_news,
             on_black_swan=self._on_black_swan,
+            on_buffer_update=self._on_news_buffer_update,
             offline=self.offline,
             is_active_fn=self._is_engine_active_for_helper,
         )
@@ -301,6 +302,7 @@ class TradingOrchestrator:
             raise RuntimeError(f"对账或初始化失败，已降级为暂停开新仓: {exc}") from exc
 
         await self._emit("engine_state", {"state": cfg.engine_state.value, "mode": cfg.execution_mode.value})
+        self.news_worker.wake_poll()
         return {"state": cfg.engine_state.value, "notes": notes}
 
     async def pause_engine(self) -> dict[str, Any]:
@@ -977,6 +979,26 @@ class TradingOrchestrator:
         cfg = await self.repo.get_config()
         return cfg.engine_state not in (EngineState.STOPPED, EngineState.HALTED_CIRCUIT_BREAKER)
 
+    async def get_news_buffer_snapshot(self, cfg: SystemConfig | None = None) -> dict[str, Any]:
+        cur_cfg = cfg if cfg is not None else await self.repo.get_config()
+        snap = self.news_worker.get_buffer_snapshot()
+        snap["offline_mode"] = self.offline
+        snap["engine_active"] = cur_cfg.engine_state not in (
+            EngineState.STOPPED,
+            EngineState.HALTED_CIRCUIT_BREAKER,
+        )
+        return snap
+
+    async def _on_news_buffer_update(self, snapshot: dict[str, Any]) -> None:
+        cfg = await self.repo.get_config()
+        payload = dict(snapshot)
+        payload["offline_mode"] = self.offline
+        payload["engine_active"] = cfg.engine_state not in (
+            EngineState.STOPPED,
+            EngineState.HALTED_CIRCUIT_BREAKER,
+        )
+        await self._emit("news_buffer", payload)
+
     async def _summarize_news(self, headlines: list[str]) -> MacroHazardState | None:
         cfg = await self.repo.get_config()
         if cfg.engine_state in (EngineState.STOPPED, EngineState.HALTED_CIRCUIT_BREAKER):
@@ -1002,7 +1024,8 @@ class TradingOrchestrator:
             temperature=0.1,
             enable_web_search=True,
         )
-        trigger_summary = f"Macro & news web recon ({len(headlines)} RSS items)"
+        consumed_news = list(headlines)
+        trigger_summary = f"Macro & news web recon ({len(consumed_news)} RSS items)"
         log_id = await self.repo.insert_decision_log(
             mode=cfg.execution_mode,
             role=DecisionRole.HELPER_NEWS.value,
@@ -1011,6 +1034,7 @@ class TradingOrchestrator:
             model_name=res.model_name,
             market_assessment=res.parsed.hazard_level if res.parsed else None,
             inner_monologue=res.parsed.summary if res.parsed else res.error,
+            consumed_news=consumed_news,
             prompt_tokens=res.prompt_tokens,
             completion_tokens=res.completion_tokens,
             cached_tokens=res.cached_tokens,
@@ -1028,6 +1052,7 @@ class TradingOrchestrator:
                 "model_name": res.model_name,
                 "market_assessment": res.parsed.hazard_level if res.parsed else None,
                 "inner_monologue": res.parsed.summary if res.parsed else res.error,
+                "consumed_news": consumed_news,
                 "latency_ms": res.latency_ms,
                 "status": res.status,
                 "created_at": utc_now_iso(),
@@ -1064,7 +1089,9 @@ class TradingOrchestrator:
             )
         except Exception:
             quick_headlines = []
-        buffered_headlines = self.news_worker.drain_news_buffer()
+        buffered_headlines = self.news_worker.drain_news_buffer(reason="ANOMALY_RECON")
+        if buffered_headlines:
+            await self._on_news_buffer_update(self.news_worker.get_buffer_snapshot())
 
         parts = [
             f"Current UTC Time: {utc_now_iso()}",
@@ -1095,6 +1122,9 @@ class TradingOrchestrator:
             logger.warning("Anomaly flash web recon failed (fail-open) for %s: %s", symbol, exc)
             return None
 
+        consumed_news = list(buffered_headlines) + [
+            h if h.startswith("[") else f"[QuickSearch] {h}" for h in quick_headlines
+        ]
         log_id = await self.repo.insert_decision_log(
             mode=cfg.execution_mode,
             role=DecisionRole.HELPER_NEWS.value,
@@ -1103,6 +1133,7 @@ class TradingOrchestrator:
             model_name=res.model_name,
             market_assessment=res.parsed.hazard_level if res.parsed else None,
             inner_monologue=res.parsed.summary if res.parsed else res.error,
+            consumed_news=consumed_news,
             prompt_tokens=res.prompt_tokens,
             completion_tokens=res.completion_tokens,
             cached_tokens=res.cached_tokens,
@@ -1120,6 +1151,7 @@ class TradingOrchestrator:
                 "model_name": res.model_name,
                 "market_assessment": res.parsed.hazard_level if res.parsed else None,
                 "inner_monologue": res.parsed.summary if res.parsed else res.error,
+                "consumed_news": consumed_news,
                 "latency_ms": res.latency_ms,
                 "status": res.status,
                 "created_at": utc_now_iso(),
@@ -1139,6 +1171,7 @@ class TradingOrchestrator:
             updated_at=utc_now_iso(),
         )
         self.news_worker._last_recon_mono = time.monotonic()
+        await self._on_news_buffer_update(self.news_worker.get_buffer_snapshot())
         return f"Helper Web Recon [{res.parsed.hazard_level}]: {res.parsed.summary}"
 
     async def _on_mark_price_tick(

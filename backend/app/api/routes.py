@@ -31,6 +31,7 @@ from app.config import SecretBox, hash_password
 from app.domain.enums import (
     BinanceEnv,
     CapitalMode,
+    DecisionRole,
     EngineState,
     ExecutionMode,
     OrderPurpose,
@@ -459,17 +460,38 @@ async def get_alerts(request: Request, _user: str = Depends(require_auth)) -> di
     }
 
 
+@router.get("/api/news/buffer")
+async def news_buffer(request: Request, _user: str = Depends(require_auth)) -> dict[str, Any]:
+    return await _orch(request).get_news_buffer_snapshot()
+
+
 @router.get("/api/logs/decisions")
 async def logs_decisions(
     request: Request,
     page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=50, ge=1, le=200),
+    page_size: int = Query(default=10, ge=1, le=200),
+    role_group: Literal["all", "chief", "helper"] = Query(default="all"),
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     orch = _orch(request)
     cfg = await orch.repo.get_config()
-    items, total = await orch.repo.list_decision_logs(cfg.execution_mode, page, page_size)
-    return {"total": total, "page": page, "items": items}
+    roles_map: dict[str, list[str] | None] = {
+        "all": None,
+        "chief": [DecisionRole.CHIEF_TRADER.value],
+        "helper": [DecisionRole.HELPER_NEWS.value, DecisionRole.HELPER_REFLECTION.value],
+    }
+    items, total = await orch.repo.list_decision_logs(
+        cfg.execution_mode, page, page_size, roles=roles_map[role_group]
+    )
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "role_group": role_group,
+        "items": items,
+    }
 
 
 @router.get("/api/reflections")

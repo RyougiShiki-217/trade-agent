@@ -201,6 +201,7 @@ CREATE TABLE IF NOT EXISTS ai_decision_logs (
     raw_actions_json TEXT,
     risk_audit_json TEXT,
     execution_results_json TEXT,
+    consumed_news_json TEXT,
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
@@ -209,6 +210,7 @@ CREATE TABLE IF NOT EXISTS ai_decision_logs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_logs_created ON ai_decision_logs(mode, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_logs_mode_role_id ON ai_decision_logs(mode, role, id DESC);
 
 CREATE TABLE IF NOT EXISTS trade_reflections (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -304,6 +306,16 @@ class Database:
             await self.conn.execute(
                 "ALTER TABLE capital_accounts ADD COLUMN sync_floor_ms INTEGER;"
             )
+
+        cur_logs = await self.conn.execute("PRAGMA table_info(ai_decision_logs);")
+        log_cols = {str(r[1]) for r in await cur_logs.fetchall()}
+        if "consumed_news_json" not in log_cols:
+            await self.conn.execute(
+                "ALTER TABLE ai_decision_logs ADD COLUMN consumed_news_json TEXT;"
+            )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_logs_mode_role_id ON ai_decision_logs(mode, role, id DESC);"
+        )
 
     async def _seed_capital_accounts(self) -> None:
         cur = await self.conn.execute(

@@ -544,6 +544,7 @@ CREATE TABLE IF NOT EXISTS ai_decision_logs (
     raw_actions_json TEXT,
     risk_audit_json TEXT,
     execution_results_json TEXT,
+    consumed_news_json TEXT,
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
@@ -552,6 +553,7 @@ CREATE TABLE IF NOT EXISTS ai_decision_logs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_logs_created ON ai_decision_logs(mode, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_logs_mode_role_id ON ai_decision_logs(mode, role, id DESC);
 
 -- 10. 平仓复盘与长期经验表
 CREATE TABLE IF NOT EXISTS trade_reflections (
@@ -603,7 +605,8 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 | `GET` | `/api/positions/history?page=1` | 历史平仓明细与胜率/盈亏比/平均 R 统计 |
 | `GET` | `/api/orders/pending` | 未成交限价挂单与活跃条件单 |
 | `GET` | `/api/alerts` | 活跃及近期已触发价格唤醒闹钟 |
-| `GET` | `/api/logs/decisions?page=1` | AI 决策思考、风控审计与执行结果日志（含耗时与 Token 计数） |
+| `GET` | `/api/news/buffer` | 内存新闻容器实时快照（待消费 RSS 队列、条数/上限、轮询与消费统计及倒计时） |
+| `GET` | `/api/logs/decisions?role_group=all&page=1&page_size=10` | AI 决策思考、风控审计与执行结果日志分页查询（支持 `role_group=chief\|helper\|all`、默认每页 `10` 条，并返回 `consumed_news` / `total_pages`） |
 | `GET` | `/api/reflections` | 平仓复盘经验库 |
 | `POST` | `/api/control/start` / `pause` / `stop` | 启动（经对账）、暂停开新仓、优雅停止（排空在途任务） |
 | `POST` | `/api/control/kill-switch` | **紧急全平**（需 `confirm: "KILL"`） |
@@ -619,14 +622,14 @@ CREATE INDEX IF NOT EXISTS idx_reflections_regime ON trade_reflections(mode, reg
 | `POST` | `/api/capital/sync-binance` | 立即执行币安专属账户余额对齐与全类型划转幂等同步 |
 | `GET` | `/api/capital/transfers?page=1` | 分页查询资金划转审计流水 |
 | `POST` | `/api/database/reset` | 分层数据库重置（`LIVE_LEDGER` / `ALL_LEDGERS` / `FACTORY_RESET`） |
-| `WS` | `/ws/stream` | 实时推送 `decision_log`、`engine_state`、`alert`、`capital_transfer`（带 JWT 鉴权） |
+| `WS` | `/ws/stream` | 实时推送 `decision_log`、`news_buffer`、`engine_state`、`alert`、`capital_transfer`（带 JWT 鉴权） |
 
 ### 9.3 前端技术栈与 5 个核心视图
 
 技术栈：**React 19 + Bun (`frontend/build.ts`) + 原生 CSS + Lucide Icons**，构建产物输出至 `frontend/dist/` 由 FastAPI 静态托管。
-1. **总览控制台**：状态灯与启停/暂停/手动唤醒/紧急全平按钮；本金卡片在 `LIVE` 模式下展示币安钱包/可用余额并提供 **`同步币安`** 按钮（免手动出入金）；总净值卡片主展示 `TWR%` / `NAV`；纯 SVG 净值图支持切换 **`账户净值 (USDT)`**（阶梯本金虚线 + 币安同步划转圆点）与 **`策略收益 (NAV)`**。
+1. **总览控制台**：状态灯与启停/暂停/手动唤醒/紧急全平按钮；本金卡片在 `LIVE` 模式下展示币安钱包/可用余额并提供 **`同步币安`** 按钮（免手动出入金）；总净值卡片主展示 `TWR%` / `NAV`；纯 SVG 净值图支持切换 **`账户净值 (USDT)`**（阶梯本金虚线 + 币安同步划转圆点）与 **`策略收益 (NAV)`**；下方实时展开 **`实时新闻容器`** 卡片（来源、紧急标记、入队时间与下次定时消费倒计时）。
 2. **持仓与剧本**：活跃持仓、绑定的 `ActiveTradeThesis`、保护单、未成交限价单与价格闹钟。
-3. **AI 思考流**：WebSocket 实时滚动展示决策角色、状态、耗时、盘面判断、内心独白与 `APPROVED / CLAMPED / REJECTED` 审计徽章。
+3. **AI 思考流**：顶部提供可展开的 **`实时新闻容器`** 状态条（默认折叠），下方将 **`主脑思考流`**（`CHIEF_TRADER`）与 **`副脑思考流`**（`HELPER_NEWS` / `HELPER_REFLECTION`）分栏独立分页展示（每页最多 10 条），副脑新闻分析卡片可查看本次消费的新闻明细；WebSocket 实时推送并按角色准确分流。
 4. **战绩与复盘**：胜率/盈亏比/平均 R、历史平仓明细、**资金划转流水表** 与 AI 复盘经验卡片。
 5. **系统配置**：模式切换、模拟盘初始本金（`LIVE` 自动同步币安只读锁定）、**保守 / 平衡 / 进取策略预设**与硬风控表单、主/副模型路由与 `agy` 状态探测、币安 `MAINNET / DEMO` 与专用代理配置、连通性测试、修改密码，以及底部 **「危险操作 · 数据库重置」** 卡片与二次确认弹窗。
 
